@@ -14,7 +14,7 @@ from data_pipeline.bev_targets import rasterize_nav_map
 from data_pipeline.orbital_synthesizer import PseudoOrbitalSynthesizer
 from models.backbone import MultiCamBackbone
 from models.decision_policy import DecisionPolicy
-from models.geometry import CameraCalibration, compute_static_camera_rays, relative_pose_se3
+from models.geometry import SIGN_LABELS, CameraCalibration, compute_static_camera_rays, relative_pose_se3
 from models.overlay_renderer import OverlayRenderer
 from models.pid_controller import PurePursuitPID
 from models.reality_view_dit import FrozenCausalVAE, RealityViewDiT
@@ -65,7 +65,9 @@ class AutonomousDrivingEngine:
             n_heads=vs_cfg["n_heads"],
             temporal_frames=vs_cfg["temporal_frames"],
             bev_bounds=vs_cfg.get("bev_bounds"),
-            bev_grid_size=vs_cfg.get("bev_grid_size", 64),
+            bev_grid_size=vs_cfg.get("bev_grid_size", 128),
+            bev_out_size=vs_cfg.get("bev_out_size", 256),
+            voxel_z_bins=vs_cfg.get("voxel_z_bins", 8),
         ).to(self.device).eval()
 
         self.policy = DecisionPolicy(
@@ -156,12 +158,18 @@ class AutonomousDrivingEngine:
         route_waypoints: np.ndarray,
         ego_speed: float,
         calibs: list[CameraCalibration],
+        front_rgb_hr: np.ndarray | None = None,
         return_xai: bool = True,
     ) -> dict:
-        """Execute Modules 1 (with BEV/TL/Hazard heads) + 2 + PID + XAI attribution."""
+        """Execute Modules 1 (with 256x256 BEV/Voxels/TL/Signs/Hazard) + 2 + PID + XAI attribution."""
         t0 = time.perf_counter()
         imgs = torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
         imgs = (imgs.float() / 255.0).to(self.amp_dtype)
+        front_hr_t = (
+            (torch.from_numpy(front_rgb_hr).permute(2, 0, 1).unsqueeze(0).to(self.device).float() / 255.0).to(self.amp_dtype)
+            if front_rgb_hr is not None
+            else imgs[:, 0]
+        )
 
         feats = self.backbone(imgs)  # [1, 6, D, Hf, Wf]
         hf, wf = feats.shape[-2], feats.shape[-1]
@@ -198,7 +206,7 @@ class AutonomousDrivingEngine:
             cam_attn = None
 
         perc_out = self.vector_space.predict_perception(
-            vs_tokens, front_cam_feats=feats[:, 0], front_rgb=imgs[:, 0]
+            vs_tokens, front_cam_feats=feats[:, 0], front_rgb=front_hr_t
         )
         t_perc = (time.perf_counter() - t0) * 1000.0
 
@@ -221,8 +229,12 @@ class AutonomousDrivingEngine:
         tl_probs = torch.softmax(perc_out["tl_logits"][0].float(), dim=-1).cpu().numpy()
         tl_idx = int(np.argmax(tl_probs))
         tl_dist_m = float(perc_out["tl_dist"][0, 0].float().cpu().item())
+        sign_probs = torch.softmax(perc_out["sign_logits"][0].float(), dim=-1).cpu().numpy()
+        sign_idx = int(np.argmax(sign_probs))
+        sign_dist_m = float(perc_out["sign_dist"][0, 0].float().cpu().item())
         haz_probs = torch.sigmoid(perc_out["hazard_logits"][0].float()).cpu().numpy()
         bev_probs = torch.sigmoid(perc_out["bev_semantic_logits"][0].float()).cpu().numpy()
+        vox_probs = torch.sigmoid(perc_out["voxel_occ_logits"][0].float()).cpu().numpy()
 
         safe = self.safety_shield.filter_controls(
             waypoints_ego=wps,
@@ -231,6 +243,8 @@ class AutonomousDrivingEngine:
             bev_semantic_probs=bev_probs,
             tl_probs=tl_probs,
             tl_dist_m=tl_dist_m,
+            sign_probs=sign_probs,
+            sign_dist_m=sign_dist_m,
         )
         tgt_speed = safe.target_speed
         stop_prob = safe.stop_prob
@@ -260,10 +274,15 @@ class AutonomousDrivingEngine:
             "perception_ms": t_perc,
             "policy_pid_ms": t_pol,
             "bev_semantic_probs": bev_probs,
+            "voxel_occ_probs": vox_probs,
             "tl_probs": tl_probs,
             "tl_state": _TL_STATES[tl_idx],
             "tl_conf": float(tl_probs[tl_idx]),
             "tl_dist_m": tl_dist_m,
+            "sign_probs": sign_probs,
+            "sign_state": SIGN_LABELS[sign_idx],
+            "sign_conf": float(sign_probs[sign_idx]),
+            "sign_dist_m": sign_dist_m,
             "hazard_probs": haz_probs,
             "cam_attn_maps": cam_attn[0].float().cpu().numpy() if cam_attn is not None else None,
             "top_policy_anchors": top_anchors,

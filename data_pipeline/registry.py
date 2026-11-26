@@ -163,8 +163,12 @@ def _extract_tar(tar_path: Path, target_dir: Path) -> list[Path]:
     return sorted(p for p in extracted_dirs if p.is_dir())
 
 
-def _downscale_and_prune_clip(clip_dir: Path, target_hw: tuple[int, int]) -> None:
-    """Keep only 6 RGB cameras (resized to 512x288) + anno/ to save ~90% Modal Volume space."""
+def _downscale_and_prune_clip(
+    clip_dir: Path,
+    target_hw: tuple[int, int],
+    front_hw: tuple[int, int] = (576, 1024),
+) -> None:
+    """Keep only 6 RGB cameras (front at 1024x576 for TL/Signs, 5 surround at 512x288) + anno/."""
     import shutil
 
     for heavy_dir in ("lidar", "lidar_seg", "occ", "radar", "bev", "expert_assessment"):
@@ -182,12 +186,15 @@ def _downscale_and_prune_clip(clip_dir: Path, target_hw: tuple[int, int]) -> Non
 
     from concurrent.futures import ThreadPoolExecutor
 
-    h, w = target_hw
+    h_sur, w_sur = target_hw
+    h_fr, w_fr = front_hw
 
     def _resize_one(img_path: Path) -> None:
+        is_front = img_path.parent.name in ("rgb_front", "FRONT")
+        th, tw = (h_fr, w_fr) if is_front else (h_sur, w_sur)
         img = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
-        if img is not None and (img.shape[0], img.shape[1]) != (h, w):
-            resized = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+        if img is not None and (img.shape[0], img.shape[1]) != (th, tw):
+            resized = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
             cv2.imwrite(str(img_path), resized, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
 
     img_paths = list(clip_dir.rglob("*.jpg"))

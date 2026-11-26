@@ -48,7 +48,9 @@ class PolicySystem(nn.Module):
             n_heads=vs["n_heads"],
             temporal_frames=vs["temporal_frames"],
             bev_bounds=vs.get("bev_bounds"),
-            bev_grid_size=vs.get("bev_grid_size", 64),
+            bev_grid_size=vs.get("bev_grid_size", 128),
+            bev_out_size=vs.get("bev_out_size", 256),
+            voxel_z_bins=vs.get("voxel_z_bins", 8),
         )
         self.policy = DecisionPolicy(
             d_model=dp["d_model"],
@@ -69,6 +71,7 @@ class PolicySystem(nn.Module):
         route_waypoints: torch.Tensor,
         ego_speed: torch.Tensor,
         nav_map: torch.Tensor | None = None,
+        front_rgb_hr: torch.Tensor | None = None,
         return_attn: bool = False,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
         """Run [B, T, 6, 3, H, W] window -> (policy_pred, vs_tokens, perception_out)."""
@@ -88,7 +91,7 @@ class PolicySystem(nn.Module):
             cam_attn = None
 
         front_feats = feats_seq[:, -1, 0]
-        front_rgb = images[:, -1, 0]
+        front_rgb = front_rgb_hr if front_rgb_hr is not None else images[:, -1, 0]
         perc_out = self.vector_space.predict_perception(
             vs_tokens, front_cam_feats=front_feats, front_rgb=front_rgb
         )
@@ -137,6 +140,8 @@ def _render_rich_bev_xai_panel(
         _, g, _ = sem.shape
         raw = np.full((g, g, 3), 14, dtype=np.uint8)
         raw[sem[3] > 0.35] = (34, 72, 132)     # Drivable lane
+        if sem.shape[0] >= 5:
+            raw[sem[4] > 0.45] = (255, 115, 25)  # Construction zone
         raw[sem[2] > 0.45] = (245, 165, 35)    # Obstacle
         raw[sem[0] > 0.45] = (235, 60, 65)     # Vehicle
         raw[sem[1] > 0.45] = (235, 65, 225)    # Pedestrian
@@ -193,46 +198,62 @@ def evaluate_policy(
     stop_correct = 0
     total = 0
 
-    inter = np.zeros(4, dtype=np.float64)
-    union = np.zeros(4, dtype=np.float64)
+    inter = np.zeros(5, dtype=np.float64)
+    union = np.zeros(5, dtype=np.float64)
+    vox_inter = 0.0
+    vox_union = 0.0
     tl_correct = 0
     red_tp = 0
     red_total = 0
+    sign_correct = 0
+    stop_sign_tp = 0
+    stop_sign_total = 0
     haz_correct = 0
     haz_total = 0
     sample_bev_panel: np.ndarray | None = None
+    use_amp = device.type == "cuda"
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
     for batch_idx, batch in enumerate(loader):
-        imgs = batch["images"].to(device)
-        rel_poses = batch["rel_poses"].to(device)
-        rays = batch["static_rays"][0].to(device)
-        route = batch["route_waypoints"].to(device)
-        speed = batch["ego_speed"].to(device)
-        gt_wp = batch["expert_waypoints"].to(device)
-        gt_spd = batch["target_speed"].to(device)
-        gt_stop = batch["stop_flag"].to(device)
+        imgs = batch["images"].to(device, non_blocking=True)
+        rel_poses = batch["rel_poses"].to(device, non_blocking=True)
+        rays = batch["static_rays"][0].to(device, non_blocking=True)
+        route = batch["route_waypoints"].to(device, non_blocking=True)
+        speed = batch["ego_speed"].to(device, non_blocking=True)
+        gt_wp = batch["expert_waypoints"].to(device, non_blocking=True)
+        gt_spd = batch["target_speed"].to(device, non_blocking=True)
+        gt_stop = batch["stop_flag"].to(device, non_blocking=True)
 
         want_vis = batch_idx == 0
-        nav_map = batch["nav_map"].to(device) if "nav_map" in batch else None
-        pred, _, perc_out = model.forward_window(
-            imgs, rel_poses, rays, route, speed, nav_map=nav_map, return_attn=want_vis
-        )
+        nav_map = batch["nav_map"].to(device, non_blocking=True) if "nav_map" in batch else None
+        front_hr = batch["front_rgb_hr"].to(device, non_blocking=True) if "front_rgb_hr" in batch else None
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            pred, _, perc_out = model.forward_window(
+                imgs, rel_poses, rays, route, speed, nav_map=nav_map, front_rgb_hr=front_hr, return_attn=want_vis
+            )
 
-        dists = torch.linalg.norm(pred["waypoints"] - gt_wp, dim=-1)
+        dists = torch.linalg.norm(pred["waypoints"].float() - gt_wp.float(), dim=-1)
         ade_sum += float(dists.mean(dim=-1).sum().item())
         fde_sum += float(dists[:, -1].sum().item())
-        speed_mae_sum += float((pred["target_speed"] - gt_spd).abs().sum().item())
-        stop_pred = (torch.sigmoid(pred["stop_logit"]) > 0.5).float()
+        speed_mae_sum += float((pred["target_speed"].float() - gt_spd.float()).abs().sum().item())
+        stop_pred = (torch.sigmoid(pred["stop_logit"].float()) > 0.5).float()
         stop_correct += int((stop_pred == gt_stop).sum().item())
         total += imgs.shape[0]
 
-        sem_probs = torch.sigmoid(perc_out["bev_semantic_logits"]).cpu().numpy()
+        sem_probs = torch.sigmoid(perc_out["bev_semantic_logits"].float()).cpu().numpy()
         gt_sem = batch["bev_semantic"].numpy()
-        pred_bin = sem_probs > 0.45
-        gt_bin = gt_sem > 0.5
-        for ch in range(4):
+        n_ch = min(sem_probs.shape[1], gt_sem.shape[1], 5)
+        pred_bin = sem_probs[:, :n_ch] > 0.45
+        gt_bin = gt_sem[:, :n_ch] > 0.5
+        for ch in range(n_ch):
             inter[ch] += float(np.logical_and(pred_bin[:, ch], gt_bin[:, ch]).sum())
             union[ch] += float(np.logical_or(pred_bin[:, ch], gt_bin[:, ch]).sum())
+
+        if "voxel_occ" in batch and "voxel_occ_logits" in perc_out:
+            vox_pred = (torch.sigmoid(perc_out["voxel_occ_logits"].float()) > 0.45).cpu().numpy()
+            vox_gt = batch["voxel_occ"].numpy() > 0.5
+            vox_inter += float(np.logical_and(vox_pred, vox_gt).sum())
+            vox_union += float(np.logical_or(vox_pred, vox_gt).sum())
 
         tl_pred = perc_out["tl_logits"].argmax(dim=-1).cpu()
         tl_gt = batch["traffic_light_state"]
@@ -241,7 +262,15 @@ def evaluate_policy(
         red_total += int(red_mask.sum().item())
         red_tp += int(((tl_pred == 3) & red_mask).sum().item())
 
-        haz_probs = torch.sigmoid(perc_out["hazard_logits"]).cpu()
+        if "sign_state" in batch and "sign_logits" in perc_out:
+            sign_pred = perc_out["sign_logits"].argmax(dim=-1).cpu()
+            sign_gt = batch["sign_state"]
+            sign_correct += int((sign_pred == sign_gt).sum().item())
+            stop_m = sign_gt == 1
+            stop_sign_total += int(stop_m.sum().item())
+            stop_sign_tp += int(((sign_pred == 1) & stop_m).sum().item())
+
+        haz_probs = torch.sigmoid(perc_out["hazard_logits"].float()).cpu()
         haz_pred = haz_probs > 0.5
         haz_gt = batch["hazard_flags"] > 0.5
         haz_correct += int((haz_pred == haz_gt).sum().item())
@@ -249,14 +278,14 @@ def evaluate_policy(
 
         if sample_bev_panel is None:
             rgb_last = (imgs[0, -1].permute(0, 2, 3, 1).cpu().numpy() * 255.0).astype(np.uint8)
-            cam_attn = perc_out["cam_attn_maps"][0].cpu().numpy() if "cam_attn_maps" in perc_out else None
+            cam_attn = perc_out["cam_attn_maps"][0].float().cpu().numpy() if "cam_attn_maps" in perc_out else None
             sample_bev_panel = _render_rich_bev_xai_panel(
                 rgb_6cam=rgb_last,
                 cam_attn=cam_attn,
                 pred_sem_probs=sem_probs[0],
                 gt_sem=gt_sem[0],
-                pred_wps=pred["waypoints"][0].cpu().numpy(),
-                gt_wps=gt_wp[0].cpu().numpy(),
+                pred_wps=pred["waypoints"][0].float().cpu().numpy(),
+                gt_wps=gt_wp[0].float().cpu().numpy(),
                 tl_pred_idx=int(tl_pred[0].item()),
                 tl_gt_idx=int(tl_gt[0].item()),
                 haz_pred=haz_probs[0].numpy(),
@@ -272,23 +301,64 @@ def evaluate_policy(
         "val_ped_iou": float(inter[1] / max(1.0, union[1])),
         "val_obs_iou": float(inter[2] / max(1.0, union[2])),
         "val_drivable_iou": float(inter[3] / max(1.0, union[3])),
+        "val_const_iou": float(inter[4] / max(1.0, union[4])),
+        "val_vox_iou": float(vox_inter / max(1.0, vox_union)),
         "val_tl_acc": tl_correct / denom,
         "val_red_light_recall": red_tp / max(1, red_total),
+        "val_sign_acc": sign_correct / denom,
+        "val_stop_sign_recall": stop_sign_tp / max(1, stop_sign_total),
         "val_hazard_acc": haz_correct / max(1, haz_total),
     }
     return metrics, sample_bev_panel
 
 
-def train(args: argparse.Namespace) -> Path:
+def _worker_init_fn(_worker_id: int) -> None:
+    """Prevent OpenCV thread pools from thrashing DataLoader worker vCPUs."""
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
+
+
+def _log_split_gt_stats(split_name: str, clips: list) -> None:
+    """Log dataset ground-truth label density across frames (metadata only, no image I/O)."""
+    n_frames = 0
+    veh_f = ped_f = obs_f = const_f = tl_red = tl_green = sign_pos = 0
+    for clip in clips:
+        for fr in clip:
+            n_frames += 1
+            cats = {ag.category for ag in fr.agents}
+            if "vehicle" in cats:
+                veh_f += 1
+            if "pedestrian" in cats:
+                ped_f += 1
+            if "obstacle" in cats:
+                obs_f += 1
+            if "construction" in cats:
+                const_f += 1
+            if fr.traffic_light_state == 3:
+                tl_red += 1
+            elif fr.traffic_light_state == 1:
+                tl_green += 1
+            if fr.sign_state > 0:
+                sign_pos += 1
+    print(
+        f"[{split_name} GT stats] frames={n_frames} veh={veh_f} ped={ped_f} obs={obs_f} "
+        f"const={const_f} tl_red={tl_red} tl_green={tl_green} sign_pos={sign_pos}",
+        flush=True,
+    )
+
+
+def train(args: argparse.Namespace, on_epoch_end=None) -> Path:
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
 
     torch.manual_seed(cfg.get("seed", 42))
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     tr_cfg = cfg["training"]
     perc_weights = cfg.get("perception_heads", {}).get("loss_weights")
 
@@ -314,7 +384,7 @@ def train(args: argparse.Namespace) -> Path:
         val_clips = train_clips[-1:]
 
     win_t = cfg["vector_space"]["temporal_frames"]
-    feat_hw = (20, 36) if cfg["backbone"]["name"] == "dinov2_vits14" else (9, 16)
+    feat_hw = (20, 36) if cfg["backbone"]["name"] == "dinov2_vits14" else ((18, 32) if cfg["backbone"]["name"] == "convnext_tiny" else (9, 16))
     train_ds = PolicyWindowDataset(train_clips, window_size=win_t, feat_hw=feat_hw)
     val_ds = PolicyWindowDataset(val_clips, window_size=win_t, feat_hw=feat_hw)
     print(
@@ -322,6 +392,8 @@ def train(args: argparse.Namespace) -> Path:
         f"val_windows={len(val_ds)} ({len(val_clips)} clips)",
         flush=True,
     )
+    _log_split_gt_stats("train", train_clips)
+    _log_split_gt_stats("val", val_clips)
 
     batch_size = args.batch_size or tr_cfg["batch_size"]
     grad_accum_steps = max(1, int(tr_cfg.get("grad_accum_steps", 2)))
@@ -336,6 +408,7 @@ def train(args: argparse.Namespace) -> Path:
             "persistent_workers": True,
             "prefetch_factor": prefetch_factor,
             "pin_memory": True,
+            "worker_init_fn": _worker_init_fn,
         }
         if n_workers > 0
         else {"num_workers": 0}
@@ -346,6 +419,7 @@ def train(args: argparse.Namespace) -> Path:
             "persistent_workers": True,
             "prefetch_factor": prefetch_factor,
             "pin_memory": True,
+            "worker_init_fn": _worker_init_fn,
         }
         if n_workers > 0
         else {"num_workers": 0, "pin_memory": device.type == "cuda"}
@@ -392,7 +466,7 @@ def train(args: argparse.Namespace) -> Path:
 
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    best_ade = float("inf")
+    best_score = float("inf")
     best_ckpt = out_dir / "policy_best.pt"
 
     for epoch in range(1, epochs + 1):
@@ -401,24 +475,41 @@ def train(args: argparse.Namespace) -> Path:
         running_perc = 0.0
         optimizer.zero_grad(set_to_none=True)
         for step_idx, batch in enumerate(train_loader):
-            imgs = batch["images"].to(device)
-            rel_poses = batch["rel_poses"].to(device)
-            rays = batch["static_rays"][0].to(device)
-            route = batch["route_waypoints"].to(device)
-            speed = batch["ego_speed"].to(device)
-            gt_wp = batch["expert_waypoints"].to(device)
-            gt_spd = batch["target_speed"].to(device)
-            gt_stop = batch["stop_flag"].to(device)
+            imgs = batch["images"].to(device, non_blocking=True)
+            rel_poses = batch["rel_poses"].to(device, non_blocking=True)
+            rays = batch["static_rays"][0].to(device, non_blocking=True)
+            route = batch["route_waypoints"].to(device, non_blocking=True)
+            speed = batch["ego_speed"].to(device, non_blocking=True)
+            gt_wp = batch["expert_waypoints"].to(device, non_blocking=True)
+            gt_spd = batch["target_speed"].to(device, non_blocking=True)
+            gt_stop = batch["stop_flag"].to(device, non_blocking=True)
 
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 b, t_len, n_cam, c, h, w = imgs.shape
-                feats = model.backbone(imgs.reshape(b * t_len, n_cam, c, h, w))
-                _, _, d, hf, wf = feats.shape
-                feats_seq = feats.reshape(b, t_len, n_cam, d, hf, wf)
-                nav_map = batch["nav_map"].to(device) if "nav_map" in batch else None
+                # History frames run under no_grad to cut ConvNeXt activation VRAM ~4x while keeping temporal BEV fusion intact.
+                if t_len > 1:
+                    with torch.no_grad():
+                        hist_feats = model.backbone(imgs[:, :-1].reshape(b * (t_len - 1), n_cam, c, h, w))
+                    _, _, d, hf, wf = hist_feats.shape
+                    hist_feats = hist_feats.reshape(b, t_len - 1, n_cam, d, hf, wf)
+                    curr_feats = model.backbone(imgs[:, -1]).unsqueeze(1)
+                    feats_seq = torch.cat([hist_feats, curr_feats], dim=1)
+                else:
+                    feats_seq = model.backbone(imgs[:, -1]).unsqueeze(1)
+                nav_map = batch["nav_map"].to(device, non_blocking=True) if "nav_map" in batch else None
+                front_hr = batch["front_rgb_hr"].to(device, non_blocking=True) if "front_rgb_hr" in batch else None
+                front_in = front_hr if front_hr is not None else imgs[:, -1, 0]
+                if model.training:
+                    gain = torch.empty(front_in.shape[0], 1, 1, 1, device=device, dtype=front_in.dtype).uniform_(0.85, 1.15)
+                    front_in = (front_in * gain).clamp(0.0, 1.0)
+                    shift = int(torch.randint(-12, 13, (1,)).item())
+                    if shift != 0:
+                        front_in = torch.roll(front_in, shifts=shift, dims=-1)
                 vs_tokens = model.vector_space(feats_seq, rays, rel_poses_step=rel_poses, nav_map=nav_map)
                 perc_out = model.vector_space.predict_perception(
-                    vs_tokens, front_cam_feats=feats_seq[:, -1, 0], front_rgb=imgs[:, -1, 0]
+                    vs_tokens,
+                    front_cam_feats=feats_seq[:, -1, 0],
+                    front_rgb=front_in,
                 )
                 perc_loss, _ = model.vector_space.compute_perception_loss(
                     perc_out, batch, loss_weights=perc_weights
@@ -451,9 +542,11 @@ def train(args: argparse.Namespace) -> Path:
         avg_perc = running_perc / max(1, len(train_loader))
         print(
             f"[Epoch {epoch}/{epochs}] loss={avg_loss:.4f} (perc={avg_perc:.4f}) "
-            f"ade={val_metrics['val_ade_m']:.3f}m veh_iou={val_metrics['val_veh_iou']:.3f} "
-            f"ped_iou={val_metrics['val_ped_iou']:.3f} tl_acc={val_metrics['val_tl_acc']:.3f} "
-            f"red_rec={val_metrics['val_red_light_recall']:.3f}",
+            f"ade={val_metrics['val_ade_m']:.3f}m veh={val_metrics['val_veh_iou']:.3f} "
+            f"ped={val_metrics['val_ped_iou']:.3f} obs={val_metrics['val_obs_iou']:.3f} "
+            f"const={val_metrics['val_const_iou']:.3f} vox={val_metrics['val_vox_iou']:.3f} "
+            f"tl_acc={val_metrics['val_tl_acc']:.3f} red_rec={val_metrics['val_red_light_recall']:.3f} "
+            f"sign_acc={val_metrics['val_sign_acc']:.3f}",
             flush=True,
         )
 
@@ -468,15 +561,27 @@ def train(args: argparse.Namespace) -> Path:
                 )
             wandb.log(log_dict)
 
-        if val_metrics["val_ade_m"] <= best_ade:
-            best_ade = val_metrics["val_ade_m"]
-            torch.save({"model": model.state_dict(), "config": cfg, "metrics": val_metrics}, best_ckpt)
+        comp_score = (
+            val_metrics["val_ade_m"]
+            - 0.20 * val_metrics["val_red_light_recall"]
+            - 0.20 * val_metrics["val_veh_iou"]
+            - 0.15 * (val_metrics["val_ped_iou"] + val_metrics["val_const_iou"])
+            - 0.10 * val_metrics["val_sign_acc"]
+        )
+        if comp_score <= best_score:
+            best_score = comp_score
+            torch.save({"model": model.state_dict(), "config": cfg, "metrics": val_metrics, "epoch": epoch}, best_ckpt)
+
+        torch.save({"model": model.state_dict(), "config": cfg, "metrics": val_metrics, "epoch": epoch}, out_dir / "policy_last.pt")
 
         if epoch % tr_cfg.get("save_every_epochs", 2) == 0:
             torch.save(
                 {"model": model.state_dict(), "config": cfg, "epoch": epoch},
                 out_dir / f"policy_epoch_{epoch:03d}.pt",
             )
+
+        if on_epoch_end is not None:
+            on_epoch_end(epoch, val_metrics)
 
     return best_ckpt
 

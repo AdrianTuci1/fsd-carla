@@ -190,9 +190,103 @@ def pack_clips_to_tar(subset: str = "bench2drive_v004") -> int:
 
 @app.function(
     image=image,
-    gpu="L40S",
-    cpu=10,
+    volumes={"/data": data_vol},
+    timeout=60 * 45,
+    cpu=16,
     memory=32768,
+)
+def upgrade_front_cam_highres(
+    subset: str = "bench2drive_v004",
+    front_w: int = 1024,
+    front_h: int = 576,
+) -> int:
+    """Upgrade rgb_front to 1024x576 inside /packed_v2/*.tar without re-downloading full dataset."""
+    import shutil
+    import sys
+    import tarfile
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    import cv2
+    from huggingface_hub import HfApi, hf_hub_download
+
+    sys.path.insert(0, "/root/project")
+    from data_pipeline.registry import get_dataset_spec
+
+    spec = get_dataset_spec(subset)
+    packed_v1 = Path(f"/data/{subset}/packed")
+    packed_v2 = Path(f"/data/{subset}/packed_v2")
+    packed_v2.mkdir(parents=True, exist_ok=True)
+    src_tars = sorted(packed_v1.glob("*.tar"))
+
+    api = HfApi()
+    remote_map = {
+        Path(x.path).name.removesuffix(".tar.gz"): x.path
+        for x in api.list_repo_tree(spec.hf_repo, repo_type="dataset")
+        if getattr(x, "path", "").endswith(".tar.gz")
+    }
+
+    def _upgrade_one(tp: Path) -> str:
+        stem = tp.stem
+        out_tar = packed_v2 / tp.name
+        if out_tar.is_file() and out_tar.stat().st_size > 1024:
+            return f"skip:{stem}"
+        remote_rel = remote_map.get(stem)
+        if not remote_rel:
+            shutil.copy2(tp, out_tar)
+            return f"copied:{stem}"
+
+        up_dir = Path(f"/tmp/up_{stem}")
+        dl_dir = Path(f"/tmp/dl_{stem}")
+        shutil.rmtree(up_dir, ignore_errors=True)
+        shutil.rmtree(dl_dir, ignore_errors=True)
+        try:
+            with tarfile.open(tp, "r") as tf:
+                tf.extractall(up_dir)
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            gz_path = hf_hub_download(
+                repo_id=spec.hf_repo, repo_type="dataset", filename=remote_rel, local_dir=str(dl_dir)
+            )
+            hr_dir = up_dir / stem / "camera" / "rgb_front"
+            if hr_dir.is_dir():
+                shutil.rmtree(hr_dir)
+            with tarfile.open(gz_path, "r:gz") as tf:
+                front_members = [m for m in tf.getmembers() if "/camera/rgb_front/" in m.name and m.isfile()]
+                tf.extractall(up_dir, members=front_members)
+
+            for jp in sorted((up_dir / stem / "camera" / "rgb_front").glob("*.jpg")):
+                img = cv2.imread(str(jp), cv2.IMREAD_COLOR)
+                if img is not None and (img.shape[0], img.shape[1]) != (front_h, front_w):
+                    res = cv2.resize(img, (front_w, front_h), interpolation=cv2.INTER_AREA)
+                    cv2.imwrite(str(jp), res, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+            tmp_tar = packed_v2 / f".{tp.name}.tmp"
+            with tarfile.open(tmp_tar, "w") as tf:
+                tf.add(up_dir / stem, arcname=stem)
+            tmp_tar.rename(out_tar)
+            return f"upgraded:{stem}"
+        finally:
+            shutil.rmtree(up_dir, ignore_errors=True)
+            shutil.rmtree(dl_dir, ignore_errors=True)
+
+    t0 = time.perf_counter()
+    done_results = []
+    # Process in chunks of 16 clips and commit volume incrementally
+    for idx in range(0, len(src_tars), 16):
+        chunk = src_tars[idx : idx + 16]
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            chunk_res = list(pool.map(_upgrade_one, chunk))
+        done_results.extend(chunk_res)
+        data_vol.commit()
+        print(f"[Upgrade] {len(done_results)}/{len(src_tars)} clips ready ({time.perf_counter() - t0:.1f}s)", flush=True)
+    return len(done_results)
+
+
+@app.function(
+    image=image,
+    gpu="L40S",
+    cpu=12,
+    memory=49152,
     secrets=[wandb_secret],
     volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
     timeout=60 * 60 * 4,
@@ -204,7 +298,7 @@ def train_policy(
     max_clips: int | None = None,
     wandb_project: str | None = "fsd-carla",
 ) -> str:
-    """Train Module 1 (Vector Space BEV/TL/Pedestrians/Obstacles) & Module 2 (Decision Policy)."""
+    """Train Perception V2 (256x256 BEV + Z=8 Voxels + Front 1024x576 TL/Signs + Policy) on L40S."""
     import argparse
     import sys
     import tarfile
@@ -218,8 +312,11 @@ def train_policy(
 
     data_dir = None
     if dataset != "synthetic":
-        packed_dir = Path(f"/data/{dataset}/packed")
-        tars = sorted(packed_dir.glob("*.tar")) if packed_dir.is_dir() else []
+        packed_v2 = Path(f"/data/{dataset}/packed_v2")
+        packed_v1 = Path(f"/data/{dataset}/packed")
+        tars = sorted(packed_v2.glob("*.tar")) if packed_v2.is_dir() else []
+        if not tars and packed_v1.is_dir():
+            tars = sorted(packed_v1.glob("*.tar"))
         if tars:
             local_clips = Path("/tmp/clips")
             local_clips.mkdir(parents=True, exist_ok=True)
@@ -229,9 +326,9 @@ def train_policy(
                 with tarfile.open(tp, "r") as tf:
                     tf.extractall(local_clips)
 
-            with ThreadPoolExecutor(max_workers=8) as pool:
+            with ThreadPoolExecutor(max_workers=12) as pool:
                 list(pool.map(_extract_one, tars))
-            print(f"[Stage] Extracted {len(tars)} packed tars to NVMe /tmp/clips in {time.perf_counter() - t0:.1f}s", flush=True)
+            print(f"[Stage] Extracted {len(tars)} packed tars ({tars[0].parent.name}) to NVMe /tmp/clips in {time.perf_counter() - t0:.1f}s", flush=True)
             data_dir = str(local_clips)
         else:
             data_dir = f"/data/{dataset}/clips"
@@ -247,7 +344,7 @@ def train_policy(
         no_pretrained=False,
         wandb_project=wandb_project,
     )
-    ckpt = train(args)
+    ckpt = train(args, on_epoch_end=lambda _ep, _m: ckpt_vol.commit())
     ckpt_vol.commit()
     return str(ckpt)
 
@@ -255,7 +352,8 @@ def train_policy(
 @app.function(
     image=image,
     gpu="L4",
-    memory=16384,
+    cpu=8,
+    memory=24576,
     secrets=[wandb_secret],
     volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
     timeout=60 * 30,
@@ -263,9 +361,9 @@ def train_policy(
 def audit_vector_space(
     dataset: str = "bench2drive_v004",
     policy_ckpt: str = "/checkpoints/policy/policy_best.pt",
-    max_clips: int = 5,
+    max_clips: int = 20,
 ) -> dict:
-    """Run XAI + Camera Ablation Audit on the trained Vector Space & save visual cards."""
+    """Run XAI + Camera Ablation Audit + L4 FP16 FPS Benchmark on held-out Town05 + Safety Val Clips."""
     import sys
     import tarfile
     from concurrent.futures import ThreadPoolExecutor
@@ -273,16 +371,23 @@ def audit_vector_space(
 
     sys.path.insert(0, "/root/project")
     os.chdir("/root/project")
+    from data_pipeline.adapters.bench2drive import _EXTRA_VAL_CLIPS
     from eval.explainability_audit import run_vector_space_audit
 
     data_dir = None
     if dataset != "synthetic":
-        packed_dir = Path(f"/data/{dataset}/packed")
-        tars = sorted(packed_dir.glob("*.tar")) if packed_dir.is_dir() else []
+        packed_v2 = Path(f"/data/{dataset}/packed_v2")
+        packed_v1 = Path(f"/data/{dataset}/packed")
+        tars = sorted(packed_v2.glob("*.tar")) if packed_v2.is_dir() else []
+        if not tars and packed_v1.is_dir():
+            tars = sorted(packed_v1.glob("*.tar"))
         if tars:
             local_clips = Path("/tmp/clips")
             local_clips.mkdir(parents=True, exist_ok=True)
-            val_tars = [t for t in tars if "_Town05_" in t.name] or tars[-max_clips:]
+            val_tars = [
+                t for t in tars
+                if "_Town05_" in t.name or any(k in t.name for k in _EXTRA_VAL_CLIPS)
+            ] or tars[-max_clips:]
             with ThreadPoolExecutor(max_workers=8) as pool:
                 list(pool.map(lambda tp: tarfile.open(tp, "r").extractall(local_clips), val_tars[:max_clips]))
             data_dir = str(local_clips)
@@ -377,8 +482,8 @@ def train_reality_view(
 @app.function(
     image=image,
     gpu="L4",
-    cpu=4,
-    memory=16384,
+    cpu=8,
+    memory=24576,
     volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
     timeout=60 * 25,
 )
@@ -400,15 +505,19 @@ def render_demo_and_res_check(
     from data_pipeline.registry import get_dataset_spec
     from eval.render_decision_video import check_native_front_resolution, generate_demo_video
 
-    packed_dir = Path(f"/data/{subset}/packed")
-    all_tars = sorted(packed_dir.glob("*.tar"))
+    packed_v2 = Path(f"/data/{subset}/packed_v2")
+    packed_v1 = Path(f"/data/{subset}/packed")
+    all_tars = sorted(packed_v2.glob("*.tar")) if packed_v2.is_dir() else []
+    if not all_tars and packed_v1.is_dir():
+        all_tars = sorted(packed_v1.glob("*.tar"))
     chosen_tars: list[Path] = []
     for kw_pair in (
         ("Town05", "RedLight"),
         ("Town05", "LeftTurn"),
-        ("PedestrianCrossing", ""),
+        ("PedestrianCrossing", "Route3830"),
+        ("ConstructionObstacle", ""),
+        ("Town05", "Stopsign"),
         ("ParkedObstacle", ""),
-        ("Town05", "GreenLight"),
     ):
         cand = next((t for t in all_tars if kw_pair[0] in t.name and kw_pair[1] in t.name and t not in chosen_tars), None)
         if cand is not None:

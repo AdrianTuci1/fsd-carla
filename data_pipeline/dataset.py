@@ -66,7 +66,7 @@ class PolicyWindowDataset(Dataset):
         self,
         clips: Sequence[Sequence[FrameSample]],
         window_size: int = 4,
-        feat_hw: tuple[int, int] = (9, 16),
+        feat_hw: tuple[int, int] = (18, 32),
     ) -> None:
         self.window_size = window_size
         self.feat_hw = feat_hw
@@ -89,19 +89,24 @@ class PolicyWindowDataset(Dataset):
         clip = self.clips[ci]
         window = clip[end_fi - self.window_size + 1 : end_fi + 1]
 
-        imgs = np.stack([f.load_rgb_6cam() for f in window], axis=0)
+        imgs_list = [f.load_rgb_6cam() for f in window[:-1]]
+        last = window[-1]
+        last_6cam, front_hr = last.load_rgb_6cam_and_front_hr()
+        imgs_list.append(last_6cam)
+        imgs = np.stack(imgs_list, axis=0)
         imgs_t = torch.from_numpy(imgs).permute(0, 1, 4, 2, 3).float() / 255.0
+        front_hr_t = torch.from_numpy(front_hr).permute(2, 0, 1).float() / 255.0
 
         rel_poses = [np.eye(4, dtype=np.float32)]
         for k in range(1, len(window)):
             rel_poses.append(relative_pose_se3(window[k - 1].ego_pose_4x4, window[k].ego_pose_4x4))
 
-        last = window[-1]
         bev = rasterize_bev_targets(last.agents, last.route_waypoints, last.expert_waypoints)
         nav_map = rasterize_nav_map(last.route_waypoints)
 
         return {
             "images": imgs_t,
+            "front_rgb_hr": front_hr_t,
             "rel_poses": torch.from_numpy(np.stack(rel_poses, axis=0)),
             "static_rays": self.static_rays,
             "route_waypoints": torch.from_numpy(last.route_waypoints).float(),
@@ -112,10 +117,13 @@ class PolicyWindowDataset(Dataset):
             "bev_semantic": torch.from_numpy(bev["bev_semantic"]).float(),
             "bev_velocity": torch.from_numpy(bev["bev_velocity"]).float(),
             "bev_vel_mask": torch.from_numpy(bev["bev_vel_mask"]).float(),
+            "voxel_occ": torch.from_numpy(bev["voxel_occ"]).float(),
             "nav_map": torch.from_numpy(nav_map).float(),
             "nav_command": torch.tensor(int(last.nav_command), dtype=torch.long),
             "traffic_light_state": torch.tensor(int(last.traffic_light_state), dtype=torch.long),
             "traffic_light_dist": torch.tensor([float(last.traffic_light_dist_m)], dtype=torch.float32),
+            "sign_state": torch.tensor(int(last.sign_state), dtype=torch.long),
+            "sign_dist": torch.tensor([float(last.sign_dist_m)], dtype=torch.float32),
             "hazard_flags": torch.tensor(
                 [float(last.hazard_obstacle), float(last.hazard_pedestrian)], dtype=torch.float32
             ),

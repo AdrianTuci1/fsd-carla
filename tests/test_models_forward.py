@@ -19,18 +19,18 @@ from models.vector_space import SimpleBEVProjector, VectorSpaceEncoder
 
 def test_simple_bev_projection_and_safety_shield() -> None:
     # Verify exact SimpleBEV projection sign: point directly ahead of CAM_FRONT maps to (grid_x≈0, grid_y≈0)
-    proj = SimpleBEVProjector(in_channels=8, bev_channels=16)
-    # Row corresponding to x≈15.5m (from x_max=48 to x_min=-16), col corresponding to y≈0m, z_idx=1 (1.1m)
-    row_x15 = int(round((48.0 - 15.5) / 64.0 * 63))
-    col_y0 = 32
-    gx, gy = proj.proj_grid[0, 1, row_x15, col_y0].tolist()
+    proj = SimpleBEVProjector(in_channels=8, bev_channels=16, grid_size=128)
+    # Row corresponding to x≈15.5m (from x_max=48 to x_min=-16), col corresponding to y≈0m, z_idx=2 (1.25m)
+    row_x15 = int(round((48.0 - 15.5) / 64.0 * 127))
+    col_y0 = 64
+    gx, gy = proj.proj_grid[0, 2, row_x15, col_y0].tolist()
     assert abs(gx) < 0.05 and abs(gy) < 0.2
-    assert float(proj.proj_valid[0, 1, row_x15, col_y0]) == 1.0
+    assert float(proj.proj_valid[0, 2, row_x15, col_y0]) == 1.0
 
-    # Verify SafetyShield brakes on RED_LIGHT and PEDESTRIAN_IN_PATH
+    # Verify SafetyShield brakes on RED_LIGHT, STOP_SIGN, WORK_ZONE, and PEDESTRIAN_IN_PATH
     shield = SafetyShield()
     wps = np.stack([np.linspace(2.0, 16.0, 8), np.zeros(8)], axis=-1)
-    clear_bev = np.zeros((4, 64, 64), dtype=np.float32)
+    clear_bev = np.zeros((5, 256, 256), dtype=np.float32)
 
     out_red = shield.filter_controls(
         wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=clear_bev,
@@ -39,7 +39,15 @@ def test_simple_bev_projection_and_safety_shield() -> None:
     assert out_red.reason == "RED_LIGHT"
     assert out_red.target_speed == 0.0 and out_red.stop_prob >= 0.9
 
-    ped_bev = np.zeros((4, 64, 64), dtype=np.float32)
+    out_stop = shield.filter_controls(
+        wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=clear_bev,
+        tl_probs=np.array([0.85, 0.05, 0.05, 0.05]), tl_dist_m=-1.0,
+        sign_probs=np.array([0.05, 0.85, 0.05, 0.03, 0.02]), sign_dist_m=5.0,
+    )
+    assert out_stop.reason == "STOP_SIGN"
+    assert out_stop.target_speed == 0.0
+
+    ped_bev = np.zeros((5, 256, 256), dtype=np.float32)
     ped_bev[1, :, :] = 0.9
     out_ped = shield.filter_controls(
         wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=ped_bev,
@@ -52,7 +60,10 @@ def test_simple_bev_projection_and_safety_shield() -> None:
 def test_module1_vector_space_perception_and_xai() -> None:
     calibs, _ = load_sensor_rig("configs/sensors.yaml")
     backbone = MultiCamBackbone(name="tiny_stub", out_dim=64, pretrained=False)
-    vs = VectorSpaceEncoder(num_queries=64, d_model=64, n_layers=2, n_heads=4, temporal_frames=4)
+    vs = VectorSpaceEncoder(
+        num_queries=64, d_model=64, n_layers=2, n_heads=4, temporal_frames=4,
+        bev_grid_size=128, bev_out_size=256, voxel_z_bins=8,
+    )
 
     imgs = torch.rand(2, 4, 6, 3, 288, 512)
     feats = backbone(imgs.reshape(8, 6, 3, 288, 512))
@@ -63,31 +74,37 @@ def test_module1_vector_space_perception_and_xai() -> None:
     rel_poses[:, 1:, 0, 3] = -0.5
 
     feats_seq = feats.reshape(2, 4, 6, 64, 9, 16)
-    nav_map = torch.ones(2, 1, 64, 64)
+    nav_map = torch.ones(2, 1, 128, 128)
     tokens, cam_attn = vs(feats_seq, rays, rel_poses_step=rel_poses, return_attn=True, nav_map=nav_map)
     assert tokens.shape == (2, 64, 64)
     assert cam_attn.shape == (2, 6, 9, 16)
     assert float(cam_attn.min()) >= 0.0 and float(cam_attn.max()) <= 1.0001
 
-    perc = vs.predict_perception(tokens, front_cam_feats=feats_seq[:, -1, 0], front_rgb=imgs[:, -1, 0])
-    assert perc["bev_semantic_logits"].shape == (2, 4, 64, 64)
-    assert perc["bev_velocity"].shape == (2, 2, 64, 64)
+    front_hr = torch.rand(2, 3, 576, 1024)
+    perc = vs.predict_perception(tokens, front_cam_feats=feats_seq[:, -1, 0], front_rgb=front_hr)
+    assert perc["bev_semantic_logits"].shape == (2, 5, 256, 256)
+    assert perc["bev_velocity"].shape == (2, 2, 128, 128)
+    assert perc["voxel_occ_logits"].shape == (2, 8, 128, 128)
     assert perc["tl_logits"].shape == (2, 4)
+    assert perc["sign_logits"].shape == (2, 5)
     assert perc["tl_dist"].shape == (2, 1)
     assert perc["hazard_logits"].shape == (2, 2)
-    assert perc["semantic_tokens"].shape == (2, 2, 64)
+    assert perc["semantic_tokens"].shape == (2, 3, 64)
 
     dummy_batch = {
-        "bev_semantic": torch.zeros(2, 4, 64, 64),
-        "bev_velocity": torch.zeros(2, 2, 64, 64),
-        "bev_vel_mask": torch.ones(2, 1, 64, 64),
+        "bev_semantic": torch.zeros(2, 5, 256, 256),
+        "bev_velocity": torch.zeros(2, 2, 128, 128),
+        "bev_vel_mask": torch.ones(2, 1, 128, 128),
+        "voxel_occ": torch.zeros(2, 8, 128, 128),
         "traffic_light_state": torch.tensor([1, 3], dtype=torch.long),
         "traffic_light_dist": torch.tensor([[20.0], [14.0]]),
+        "sign_state": torch.tensor([1, 2], dtype=torch.long),
+        "sign_dist": torch.tensor([[12.0], [18.0]]),
         "hazard_flags": torch.tensor([[0.0, 1.0], [1.0, 0.0]]),
     }
     p_loss, p_metrics = vs.compute_perception_loss(perc, dummy_batch)
     assert torch.isfinite(p_loss)
-    assert "loss_tl" in p_metrics
+    assert "loss_tl" in p_metrics and "loss_sign" in p_metrics and "loss_voxel_occ" in p_metrics
 
     # Streaming inference step with SE(3) BEV warping
     vs.temporal_queue.reset()

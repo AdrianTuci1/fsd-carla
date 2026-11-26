@@ -23,6 +23,7 @@ from models.geometry import (
     BEV_GRID_SIZE,
     BEV_X_RANGE,
     BEV_Y_RANGE,
+    SIGN_LABELS,
     CameraCalibration,
     compute_static_camera_rays,
     project_points_ego_to_image,
@@ -52,8 +53,10 @@ _TL_COLORS_RGB = {
 _SHIELD_COLORS = {
     "CLEAR": (42, 185, 95),
     "RED_LIGHT": (235, 55, 65),
+    "STOP_SIGN": (245, 70, 80),
     "PEDESTRIAN_IN_PATH": (225, 60, 215),
     "OBSTACLE_IN_PATH": (240, 155, 35),
+    "WORK_ZONE": (255, 130, 30),
 }
 
 
@@ -190,9 +193,10 @@ def _draw_bev_panel(
     for r_m in (10, 20, 30, 40):
         cv2.circle(canvas, (ego_cx, ego_ry), int(round(r_m * px_per_m)), (32, 36, 46), 1, lineType=cv2.LINE_AA)
 
-    # Smooth upsampled BEV masks from 64x64 -> (panel_h, panel_w)
+    # Smooth upsampled BEV masks from 256x256 -> (panel_h, panel_w)
+    c_sem = pred_sem_probs.shape[0]
     up_sem = np.stack(
-        [cv2.resize(pred_sem_probs[c], (panel_w, panel_h), interpolation=cv2.INTER_LINEAR) for c in range(4)],
+        [cv2.resize(pred_sem_probs[c], (panel_w, panel_h), interpolation=cv2.INTER_LINEAR) for c in range(c_sem)],
         axis=0,
     )
 
@@ -204,12 +208,14 @@ def _draw_bev_panel(
     road_contours, _ = cv2.findContours(road_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(canvas, road_contours, -1, (95, 165, 245), 2, lineType=cv2.LINE_AA)
 
-    # 2. Predicted obstacles (ch2), vehicles (ch0), pedestrians (ch1) with contours
+    # 2. Predicted construction (ch4), obstacles (ch2), vehicles (ch0), pedestrians (ch1)
     layer_specs = [
         (2, 0.45, (235, 145, 30), (255, 190, 90)),    # Obstacles: amber
         (0, 0.45, (205, 45, 55), (255, 105, 110)),    # Vehicles: red
         (1, 0.38, (215, 45, 205), (255, 130, 245)),   # Pedestrians: magenta
     ]
+    if c_sem >= 5:
+        layer_specs.insert(0, (4, 0.42, (255, 115, 25), (255, 210, 120)))  # Work zone: bright orange
     for ch, thr, fill_col, edge_col in layer_specs:
         mask = (up_sem[ch] > thr).astype(np.uint8)
         if mask.any():
@@ -227,6 +233,10 @@ def _draw_bev_panel(
             pc, pr = _bev_xy_to_px(ag.x, ag.y, panel_w, panel_h)
             cv2.circle(canvas, (pc, pr), 9, (255, 220, 255), 2, lineType=cv2.LINE_AA)
             cv2.putText(canvas, "PED", (pc + 10, pr + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 210, 255), 1)
+        elif ag.category == "construction" and max(ag.length, ag.width) < 1.0:
+            pc, pr = _bev_xy_to_px(ag.x, ag.y, panel_w, panel_h)
+            tri = np.array([[pc, pr - 7], [pc - 6, pr + 5], [pc + 6, pr + 5]], dtype=np.int32)
+            cv2.polylines(canvas, [tri], True, (255, 200, 90), 2, lineType=cv2.LINE_AA)
         else:
             hl = max(0.45, ag.length * 0.5)
             hw = max(0.35, ag.width * 0.5)
@@ -327,53 +337,67 @@ def _draw_telemetry_panel(
     num_gt_veh: int,
     num_gt_ped: int,
     num_gt_obs: int,
+    sign_probs: np.ndarray | None = None,
+    gt_sign_idx: int = 0,
+    sign_dist_m: float = -1.0,
 ) -> np.ndarray:
-    """Render far-right decision & control cockpit panel (Traffic Light, Steering Wheel, Pedals, Logic)."""
+    """Render far-right decision & control cockpit panel (Traffic Light, Signs, Steering Wheel, Pedals, Logic)."""
     panel = np.full((panel_h, panel_w, 3), 20, dtype=np.uint8)
     y = 14
 
-    # 1. Traffic Light Widget
-    cv2.putText(panel, "TRAFFIC LIGHT STATUS", (16, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (215, 225, 240), 2)
-    y += 32
+    # 1. Traffic Light + Traffic Sign Widget
+    cv2.putText(panel, "TRAFFIC LIGHT & SIGNS", (16, y + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (215, 225, 240), 2)
+    y += 30
     pred_tl = int(np.argmax(tl_probs))
 
     # Vertical lamp housing
-    cv2.rectangle(panel, (18, y), (74, y + 132), (34, 38, 48), -1)
-    cv2.rectangle(panel, (18, y), (74, y + 132), (80, 90, 110), 1)
+    cv2.rectangle(panel, (18, y), (74, y + 122), (34, 38, 48), -1)
+    cv2.rectangle(panel, (18, y), (74, y + 122), (80, 90, 110), 1)
     lamp_specs = [
-        (3, y + 24, (245, 55, 65)),   # RED
-        (2, y + 66, (245, 200, 45)),  # YELLOW
-        (1, y + 108, (45, 225, 105)), # GREEN
+        (3, y + 22, (245, 55, 65)),   # RED
+        (2, y + 61, (245, 200, 45)),  # YELLOW
+        (1, y + 100, (45, 225, 105)), # GREEN
     ]
     for tl_id, cy, on_col in lamp_specs:
         col = on_col if pred_tl == tl_id else (45, 48, 56)
-        cv2.circle(panel, (46, cy), 14, col, -1, lineType=cv2.LINE_AA)
+        cv2.circle(panel, (46, cy), 13, col, -1, lineType=cv2.LINE_AA)
         if pred_tl == tl_id:
-            cv2.circle(panel, (46, cy), 17, on_col, 1, lineType=cv2.LINE_AA)
+            cv2.circle(panel, (46, cy), 16, on_col, 1, lineType=cv2.LINE_AA)
 
     # Probability bars + GT label
     prob_items = [("RED", 3, (245, 65, 75)), ("YEL", 2, (245, 200, 45)), ("GRN", 1, (50, 225, 110)), ("NON", 0, (140, 150, 165))]
     for idx_i, (lbl, cls_i, col) in enumerate(prob_items):
-        by = y + 14 + idx_i * 25
+        by = y + 12 + idx_i * 23
         p_val = float(tl_probs[cls_i])
-        cv2.putText(panel, lbl, (88, by + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (190, 200, 215), 1)
-        cv2.rectangle(panel, (128, by - 6), (280, by + 8), (38, 42, 52), -1)
-        cv2.rectangle(panel, (128, by - 6), (128 + int(152 * np.clip(p_val, 0.0, 1.0)), by + 8), col, -1)
-        cv2.putText(panel, f"{int(round(p_val * 100)):3d}%", (286, by + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (210, 220, 230), 1)
+        cv2.putText(panel, lbl, (88, by + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (190, 200, 215), 1)
+        cv2.rectangle(panel, (128, by - 6), (280, by + 7), (38, 42, 52), -1)
+        cv2.rectangle(panel, (128, by - 6), (128 + int(152 * np.clip(p_val, 0.0, 1.0)), by + 7), col, -1)
+        cv2.putText(panel, f"{int(round(p_val * 100)):3d}%", (286, by + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (210, 220, 230), 1)
 
     dist_txt = f"{tl_dist_m:.1f}m" if tl_dist_m > 0 else "--"
     cv2.putText(
         panel,
-        f"PRED: {_TL_LABELS[pred_tl]} ({dist_txt}) | GT: {_TL_LABELS[gt_tl_idx]}",
-        (16, y + 150),
+        f"TL: {_TL_LABELS[pred_tl]} ({dist_txt}) | GT: {_TL_LABELS[gt_tl_idx]}",
+        (16, y + 140),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.47,
+        0.45,
         _TL_COLORS_RGB.get(gt_tl_idx, (220, 220, 220)),
         1,
     )
-    y += 172
+    pred_sign = int(np.argmax(sign_probs)) if sign_probs is not None else 0
+    s_dist = f"{sign_dist_m:.1f}m" if sign_dist_m > 0 else "--"
+    cv2.putText(
+        panel,
+        f"SIGN: {SIGN_LABELS[pred_sign]} ({s_dist}) | GT: {SIGN_LABELS[gt_sign_idx]}",
+        (16, y + 162),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        (255, 195, 95) if (pred_sign > 0 or gt_sign_idx > 0) else (175, 185, 200),
+        1,
+    )
+    y += 174
     cv2.line(panel, (14, y), (panel_w - 14, y), (45, 50, 62), 1)
-    y += 16
+    y += 14
 
     # 2. Live Steering Wheel Gauge
     cv2.putText(panel, "STEERING COMMAND (PURE PURSUIT)", (16, y + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (215, 225, 240), 2)
@@ -466,6 +490,9 @@ def render_cockpit_frame(
     split_tag: str,
     time_s: float,
     total_s: float,
+    front_rgb_hr: np.ndarray | None = None,
+    sign_probs: np.ndarray | None = None,
+    sign_dist_m: float = -1.0,
 ) -> np.ndarray:
     """Render a crisp 1920x1080 HD driving-decision cockpit frame (RGB uint8)."""
     canvas = np.full((1080, 1920, 3), 14, dtype=np.uint8)
@@ -494,14 +521,23 @@ def render_cockpit_frame(
     cv2.putText(canvas, f"SHIELD: {safe_out.reason}", (1582, 33), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (15, 18, 22), 2)
 
     # --- Left Column: Cameras + Legend (x=0..960, y=54..1080) ---
-    front_big = cv2.resize(rgb_6cam[0], (960, 450), interpolation=cv2.INTER_CUBIC)
+    front_src = front_rgb_hr if front_rgb_hr is not None else rgb_6cam[0]
+    front_big = cv2.resize(front_src, (960, 450), interpolation=cv2.INTER_CUBIC)
     front_big = _draw_front_trajectory_overlay(front_big, frame.calibs[0], pred_waypoints)
-    cv2.rectangle(front_big, (8, 8), (200, 34), (15, 20, 28), -1)
-    cv2.putText(front_big, "FRONT + TRAJECTORY", (14, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (120, 250, 175), 1)
+    cv2.rectangle(front_big, (8, 8), (245, 34), (15, 20, 28), -1)
+    cv2.putText(
+        front_big,
+        f"FRONT {front_src.shape[1]}x{front_src.shape[0]} + TRAJ",
+        (14, 27),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (120, 250, 175),
+        1,
+    )
 
-    # Traffic light 2.5x zoom inset from upper-center raw front cam
-    fh, fw = rgb_6cam[0].shape[:2]
-    crop_tl = rgb_6cam[0][0 : int(fh * 0.46), int(fw * 0.28) : int(fw * 0.72)]
+    # Traffic light & sign 2.5x zoom inset from upper-center raw front cam
+    fh, fw = front_src.shape[:2]
+    crop_tl = front_src[0 : int(fh * 0.46), int(fw * 0.28) : int(fw * 0.72)]
     tl_zoom = cv2.resize(crop_tl, (256, 128), interpolation=cv2.INTER_CUBIC)
     cv2.rectangle(tl_zoom, (0, 0), (255, 127), (255, 210, 65), 2)
     cv2.rectangle(tl_zoom, (4, 4), (170, 24), (15, 18, 24), -1)
@@ -586,6 +622,9 @@ def render_cockpit_frame(
         num_gt_veh=num_veh,
         num_gt_ped=num_ped,
         num_gt_obs=num_obs,
+        sign_probs=sign_probs,
+        gt_sign_idx=int(getattr(frame, "sign_state", 0)),
+        sign_dist_m=sign_dist_m,
     )
     canvas[54:1080, 1580:1920] = tele
 
@@ -596,13 +635,14 @@ def render_cockpit_frame(
 
 
 def _select_demo_clips(clips: Sequence[Sequence[FrameSample]]) -> list[tuple[str, str, list[FrameSample]]]:
-    """Select up to 4-5 diverse scenario clips totaling >= 580 playable frames for a ~60s demo."""
+    """Select up to 5 diverse OOD/safety-critical clips (RedLight, LeftTurn, Pedestrian, Construction, Stopsign)."""
     targets = [
         ("RedLight_Town05", lambda name: "Town05" in name and "RedLight" in name),
         ("LeftTurn_Town05", lambda name: "Town05" in name and "LeftTurn" in name),
-        ("PedestrianCrossing", lambda name: "Pedestrian" in name),
-        ("ParkedObstacle", lambda name: "Obstacle" in name or "Accident" in name),
-        ("GreenLight_Town05", lambda name: "Town05" in name and "GreenLight" in name),
+        ("Pedestrian_OOD", lambda name: "Pedestrian" in name),
+        ("Roadwork_OOD", lambda name: "Construction" in name),
+        ("Stopsign_Town05", lambda name: "Town05" in name and "Stopsign" in name),
+        ("Obstacle_OOD", lambda name: "Obstacle" in name or "Accident" in name),
     ]
     used_ids: set[str] = set()
     chosen: list[tuple[str, str, list[FrameSample]]] = []
@@ -652,7 +692,7 @@ def generate_demo_video(
         raise RuntimeError(f"No playable Bench2Drive clips found under {data_dir}")
 
     win_t = int(cfg["vector_space"]["temporal_frames"])
-    feat_hw = (20, 36) if cfg["backbone"]["name"] == "dinov2_vits14" else (9, 16)
+    feat_hw = (20, 36) if cfg["backbone"]["name"] == "dinov2_vits14" else ((18, 32) if cfg["backbone"]["name"] == "convnext_tiny" else (9, 16))
     static_rays = compute_static_camera_rays(selected[0][2][0].calibs, feat_hw[0], feat_hw[1]).to(device)
 
     pid_cfg = cfg.get("pid_controller", {})
@@ -714,10 +754,19 @@ def generate_demo_video(
                     del rgb_cache[old_k]
 
                 last = win_frames[-1]
+                _, front_hr = last.load_rgb_6cam_and_front_hr()
                 # win_rgbs stacks to [T, 6, H, W, 3] -> [1, T, 6, 3, H, W]
                 imgs_t = (
                     torch.from_numpy(np.stack(win_rgbs, axis=0))
                     .permute(0, 1, 4, 2, 3)
+                    .float()
+                    .div(255.0)
+                    .unsqueeze(0)
+                    .to(device)
+                )
+                front_hr_t = (
+                    torch.from_numpy(front_hr)
+                    .permute(2, 0, 1)
                     .float()
                     .div(255.0)
                     .unsqueeze(0)
@@ -729,7 +778,9 @@ def generate_demo_video(
                 nav_t = torch.from_numpy(rasterize_nav_map(last.route_waypoints)).float().unsqueeze(0).to(device)
 
                 with torch.no_grad(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    pred, _, perc = model.forward_window(imgs_t, rel_t, static_rays, route_t, spd_t, nav_map=nav_t)
+                    pred, _, perc = model.forward_window(
+                        imgs_t, rel_t, static_rays, route_t, spd_t, nav_map=nav_t, front_rgb_hr=front_hr_t
+                    )
 
                 sem_probs = torch.sigmoid(perc["bev_semantic_logits"][0]).float().cpu().numpy()
                 pred_wps = pred["waypoints"][0].float().cpu().numpy()
@@ -737,6 +788,8 @@ def generate_demo_video(
                 stop_prob = float(torch.sigmoid(pred["stop_logit"][0]).item())
                 tl_probs = torch.softmax(perc["tl_logits"][0].float(), dim=-1).cpu().numpy()
                 tl_dist_m = float(perc["tl_dist"][0].item())
+                sign_probs = torch.softmax(perc["sign_logits"][0].float(), dim=-1).cpu().numpy()
+                sign_dist_m = float(perc["sign_dist"][0].item())
 
                 safe_out = shield.filter_controls(
                     waypoints_ego=pred_wps,
@@ -745,6 +798,8 @@ def generate_demo_video(
                     bev_semantic_probs=sem_probs,
                     tl_probs=tl_probs,
                     tl_dist_m=tl_dist_m,
+                    sign_probs=sign_probs,
+                    sign_dist_m=sign_dist_m,
                 )
                 cmd = pid.step(
                     waypoints=pred_wps,
@@ -770,6 +825,9 @@ def generate_demo_video(
                     split_tag=split_tag,
                     time_s=rendered_count / float(fps),
                     total_s=total_s,
+                    front_rgb_hr=front_hr,
+                    sign_probs=sign_probs,
+                    sign_dist_m=sign_dist_m,
                 )
                 writer.write(cv2.cvtColor(cockpit_rgb, cv2.COLOR_RGB2BGR))
                 rendered_count += 1
@@ -793,8 +851,8 @@ def generate_demo_video(
                     score = float(num_ped) + float(sem_probs[1].max())
                     if score > keyframes.get("keyframe_03_pedestrian.png", (-1.0, None))[0]:
                         keyframes["keyframe_03_pedestrian.png"] = (score, cockpit_rgb)
-                elif "Obstacle" in label or "GreenLight" in label:
-                    score = float(num_obs) + float(sem_probs[0].max() + sem_probs[2].max())
+                elif "Roadwork" in label or "Obstacle" in label or "Stopsign" in label:
+                    score = float(num_obs) + float(sem_probs[0].max()) + (float(sem_probs[4].max()) if sem_probs.shape[0] >= 5 else 0.0)
                     if score > keyframes.get("keyframe_04_obstacle.png", (-1.0, None))[0]:
                         keyframes["keyframe_04_obstacle.png"] = (score, cockpit_rgb)
 

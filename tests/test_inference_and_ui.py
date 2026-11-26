@@ -27,10 +27,12 @@ def test_engine_xai_and_replay_backend() -> None:
     )
     assert ctrl["waypoints"].shape == (8, 2)
     assert -1.0 <= ctrl["steer"] <= 1.0
-    assert ctrl["bev_semantic_probs"].shape == (4, 64, 64)
+    assert ctrl["bev_semantic_probs"].shape == (5, 256, 256)
+    assert ctrl["voxel_occ_probs"].shape == (8, 128, 128)
     assert ctrl["tl_state"] in ("NONE", "GREEN", "YELLOW", "RED")
+    assert ctrl["sign_state"] in ("NONE", "STOP", "CONSTRUCTION", "SPEED_LIMIT", "YIELD")
     assert ctrl["cam_attn_maps"] is not None and ctrl["cam_attn_maps"].shape[0] == 6
-    assert ctrl["safety_reason"] in ("CLEAR", "RED_LIGHT", "PEDESTRIAN_IN_PATH", "OBSTACLE_IN_PATH")
+    assert ctrl["safety_reason"] in ("CLEAR", "RED_LIGHT", "STOP_SIGN", "PEDESTRIAN_IN_PATH", "OBSTACLE_IN_PATH", "WORK_ZONE")
     assert len(ctrl["top_policy_anchors"]) == 10
 
     chunk = engine.generate_reality_chunk(
@@ -75,7 +77,7 @@ def test_render_cockpit_frame_shape() -> None:
     hd = render_cockpit_frame(
         frame=frame,
         rgb_6cam=frame.rgb_6cam,
-        pred_sem_probs=np.zeros((4, 64, 64), dtype=np.float32),
+        pred_sem_probs=np.zeros((5, 256, 256), dtype=np.float32),
         pred_waypoints=frame.expert_waypoints,
         raw_target_speed=5.5,
         tl_probs=np.array([0.1, 0.1, 0.1, 0.7], dtype=np.float32),
@@ -87,6 +89,8 @@ def test_render_cockpit_frame_shape() -> None:
         split_tag="Test",
         time_s=1.2,
         total_s=60.0,
+        sign_probs=np.array([0.1, 0.7, 0.1, 0.05, 0.05], dtype=np.float32),
+        sign_dist_m=11.0,
     )
     assert hd.shape == (1080, 1920, 3)
     assert hd.dtype == np.uint8

@@ -79,10 +79,16 @@ class MultiCamBackbone(nn.Module):
                 "convnext_tiny.fb_in22k_ft_in1k_384",
                 pretrained=pretrained,
                 features_only=True,
-                out_indices=(-1,),
+                out_indices=(-2, -1),  # stride-16 (384ch, 18x32) + stride-32 (768ch, 9x16)
             )
-            self.feat_channels = 768
-            self.proj = nn.Conv2d(self.feat_channels, out_dim, kernel_size=1)
+            self.feat_channels = 384
+            self.lat16 = nn.Conv2d(384, out_dim, kernel_size=1, bias=False)
+            self.lat32 = nn.Conv2d(768, out_dim, kernel_size=1, bias=False)
+            self.proj = nn.Sequential(
+                nn.Conv2d(out_dim, out_dim, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(8, out_dim),
+                nn.GELU(),
+            )
             self.vit_mode = False
             self._configure_freezing(freeze_backbone, unfreeze_last_n_blocks)
         else:
@@ -105,6 +111,12 @@ class MultiCamBackbone(nn.Module):
                 for p in stage.parameters():
                     p.requires_grad = True
         elif hasattr(self.encoder, "stages_3"):
+            if unfreeze_last_n >= 2 and hasattr(self.encoder, "stages_2"):
+                for p in self.encoder.stages_2.parameters():
+                    p.requires_grad = True
+                if hasattr(self.encoder, "norm_2"):
+                    for p in self.encoder.norm_2.parameters():
+                        p.requires_grad = True
             for p in self.encoder.stages_3.parameters():
                 p.requires_grad = True
             if hasattr(self.encoder, "norm_3"):
@@ -135,7 +147,10 @@ class MultiCamBackbone(nn.Module):
             patch_tokens = tokens[:, -hf * wf :, :]
             feat = patch_tokens.transpose(1, 2).reshape(b * n_cam, self.feat_channels, hf, wf)
         elif self.name == "convnext_tiny":
-            feat = self.encoder(x)[-1]
+            f16, f32 = self.encoder(x)
+            p16 = self.lat16(f16)
+            p32 = F.interpolate(self.lat32(f32), size=f16.shape[-2:], mode="bilinear", align_corners=False)
+            feat = p16 + p32
         else:
             feat = self.encoder(x)
 

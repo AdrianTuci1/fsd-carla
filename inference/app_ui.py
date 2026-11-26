@@ -76,10 +76,12 @@ def _stitch_6cam_grid(
 
 
 def _render_bev_semantic_rgb(bev_probs: np.ndarray) -> np.ndarray:
-    """Colorize [4, 64, 64] Vector Space semantic probabilities (veh, ped, obs, drivable)."""
-    _, g, w = bev_probs.shape
+    """Colorize [4 or 5, G, G] Vector Space semantic probabilities."""
+    c_dim, g, w = bev_probs.shape
     canvas = np.full((g, w, 3), 12, dtype=np.uint8)
     canvas[bev_probs[3] > 0.35] = (34, 72, 128)    # Drivable corridor
+    if c_dim >= 5:
+        canvas[bev_probs[4] > 0.45] = (255, 115, 25)  # Construction zone
     canvas[bev_probs[2] > 0.45] = (245, 165, 35)   # Obstacles
     canvas[bev_probs[0] > 0.45] = (235, 65, 65)    # Vehicles
     canvas[bev_probs[1] > 0.45] = (235, 65, 225)   # Pedestrians

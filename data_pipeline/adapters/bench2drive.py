@@ -57,6 +57,14 @@ _CARLA_TL_INT_MAP = {
 # Reflection matrix converting CARLA left-handed (+Y right) <-> ISO right-handed (+Y left)
 _S_CARLA_TO_ISO = np.diag([1.0, -1.0, 1.0, 1.0])
 
+# Held-out safety-critical clips for OOD validation of pedestrians, construction zones & parked obstacles
+_EXTRA_VAL_CLIPS = (
+    "PedestrianCrossing_Town13_Route3830",
+    "VehicleTurningRoutePedestrian_Town12_Route10783",
+    "ConstructionObstacle_Town12_Route18429",
+    "ParkedObstacle_Town12_Route19793",
+)
+
 
 def _resolve_subdir(clip_dir: Path, candidates: tuple[str, ...]) -> Path | None:
     for rel in candidates:
@@ -88,11 +96,31 @@ def _map_category(raw_cls: str, type_id: str = "") -> str | None:
         return "pedestrian"
     if any(k in s for k in ("traffic_light", "trafficlight", "traffic.traffic_light")):
         return "traffic_light"
+    if any(k in s for k in ("traffic_sign", "traffic.stop", "traffic.yield", "speed_limit")):
+        if any(k in s for k in ("construction", "warningconstruction", "trafficwarning", "cone")):
+            return "construction_sign"
+        return "traffic_sign"
     if any(k in s for k in ("vehicle", "car", "truck", "bus", "bike", "bicycle", "motorcycle")):
         return "vehicle"
-    if any(k in s for k in ("static", "obstacle", "cone", "barrier", "prop", "construction", "debris")):
+    if any(k in s for k in ("constructioncone", "warningconstruction", "trafficwarning", "construction", "barrier")):
+        return "construction"
+    if any(k in s for k in ("static", "obstacle", "cone", "prop", "debris")):
         return "obstacle"
     return None
+
+
+def _parse_sign_type(raw_cls: str, type_id: str) -> int:
+    """Map Bench2Drive sign/warning type_id into 0=none, 1=stop, 2=construction, 3=speed_limit, 4=yield."""
+    s = f"{raw_cls} {type_id}".lower()
+    if "traffic.stop" in s or "stopsign" in s or s.endswith(".stop"):
+        return 1
+    if any(k in s for k in ("construction", "trafficwarning", "warningconstruction")):
+        return 2
+    if "speed_limit" in s or "speedlimit" in s:
+        return 3
+    if "yield" in s or "give_way" in s:
+        return 4
+    return 0
 
 
 def _parse_tl_state(val, is_carla_enum: bool = False) -> int:
@@ -131,10 +159,10 @@ class Bench2DriveAdapter:
         for p in sorted(self.root_dir.iterdir()):
             if not p.is_dir():
                 continue
-            if _resolve_subdir(p, _CAM_DIR_CANDIDATES[0]) is None:
+            if any(_resolve_subdir(p, c) is None for c in _CAM_DIR_CANDIDATES):
                 continue
             town = _parse_town_from_name(p.name)
-            is_val = town in self.val_towns
+            is_val = (town in self.val_towns) or any(tok in p.name for tok in _EXTRA_VAL_CLIPS)
             if (self.split == "val" and is_val) or (self.split == "train" and not is_val) or (self.split == "all"):
                 candidates.append(p)
         return candidates
@@ -210,12 +238,14 @@ class Bench2DriveAdapter:
         anno: dict,
         T_ego_from_world_iso: np.ndarray,
         w2e_carla: np.ndarray | None,
-    ) -> tuple[list[AgentBox3D], int, float]:
+    ) -> tuple[list[AgentBox3D], int, float, int, float]:
         agents: list[AgentBox3D] = []
         tl_state = _parse_tl_state(anno.get("traffic_light_state", anno.get("affecting_light", 0)), is_carla_enum=False)
         if tl_state == 0 and anno.get("red_light", False):
             tl_state = 3
         tl_dist = float(anno.get("traffic_light_dist", -1.0))
+        sign_state = 0
+        sign_dist = -1.0
 
         boxes = anno.get("bounding_boxes", anno.get("boxes", [])) or []
         for box in boxes:
@@ -236,9 +266,13 @@ class Bench2DriveAdapter:
                 ex, ey, ez = float(p_carla[0]), float(-p_carla[1]), float(p_carla[2])
                 rot = box.get("rotation", [0.0, 0.0, 0.0])
                 yaw_carla_deg = float(rot[2]) if isinstance(rot, (list, tuple)) and len(rot) >= 3 else 0.0
-                # Compute relative yaw using ego's world yaw from w2e_carla
-                ego_yaw_carla = math.atan2(w2e_carla[0, 1], w2e_carla[0, 0])
-                eyaw = -(math.radians(yaw_carla_deg) + ego_yaw_carla)
+                # Exact relative yaw by transforming world forward unit vector via w2e_carla[:3, :3]
+                fwd_w = np.array(
+                    [math.cos(math.radians(yaw_carla_deg)), math.sin(math.radians(yaw_carla_deg)), 0.0],
+                    dtype=np.float64,
+                )
+                fwd_carla_ego = w2e_carla[:3, :3] @ fwd_w
+                eyaw = float(math.atan2(-fwd_carla_ego[1], fwd_carla_ego[0]))
             else:
                 loc = box.get("location", [0.0, 0.0, 0.0])
                 cx, cy, cz = float(loc[0]), float(loc[1]), float(loc[2]) if len(loc) > 2 else 0.0
@@ -251,9 +285,11 @@ class Bench2DriveAdapter:
                 eyaw = math.radians(wyaw_deg) + ego_yaw_world
 
             if cat == "traffic_light":
-                # Keep nearest traffic light ahead of ego (x > -2m, |y| < 18m)
+                # Strict affects_ego filter: never pick cross-street traffic lights
                 dist = float(box.get("distance", math.hypot(ex, ey)))
-                if ex > -2.0 and abs(ey) < 18.0 and (tl_dist < 0.0 or dist < tl_dist):
+                affects = box.get("affects_ego")
+                is_relevant = bool(affects) if affects is not None else (0.0 <= ex <= 48.0 and abs(ey) < 6.0)
+                if is_relevant and (tl_dist < 0.0 or dist < tl_dist):
                     raw_s = box.get("state", box.get("color", 4))
                     # Bench2Drive uses CARLA TrafficLightState int enum (0=Red,1=Yellow,2=Green,3=Off)
                     box_tl = _parse_tl_state(raw_s, is_carla_enum=isinstance(raw_s, (int, float)))
@@ -261,6 +297,18 @@ class Bench2DriveAdapter:
                         tl_state = box_tl
                         tl_dist = dist
                 continue
+
+            if cat in ("traffic_sign", "construction_sign"):
+                dist = float(box.get("distance", math.hypot(ex, ey)))
+                parsed_sign = _parse_sign_type(raw_cls, type_id)
+                affects = box.get("affects_ego")
+                in_corridor = bool(affects) or (0.0 <= ex <= 35.0 and abs(ey) < 10.0)
+                if parsed_sign > 0 and in_corridor and (sign_dist < 0.0 or dist < sign_dist):
+                    sign_state = parsed_sign
+                    sign_dist = dist
+                if cat == "traffic_sign":
+                    continue
+                cat = "construction"
 
             ext = box.get("extent", [2.0, 1.0, 0.8])
             length = float(ext[0]) * 2.0 if "extent" in box else float(box.get("length", 4.2))
@@ -286,7 +334,7 @@ class Bench2DriveAdapter:
                 )
             )
 
-        return agents, tl_state, tl_dist
+        return agents, tl_state, tl_dist, sign_state, sign_dist
 
     def load_clip(self, clip_dir: Path, lazy: bool = False) -> list[FrameSample]:
         cam_dirs = [_resolve_subdir(clip_dir, c) for c in _CAM_DIR_CANDIDATES]
@@ -366,11 +414,11 @@ class Bench2DriveAdapter:
             route_arr = np.stack(route_wps, axis=0)
 
             anno_i = annos[min(i, len(annos) - 1)]
-            agents, tl_state, tl_dist = self._parse_agents_and_tl(
+            agents, tl_state, tl_dist, sign_state, sign_dist = self._parse_agents_and_tl(
                 anno_i, T_ego_from_world, w2e_carla_list[i]
             )
             if lazy:
-                haz_obs = 1.0 if any(ag.category in ("vehicle", "obstacle") and (0.0 <= ag.x <= 18.0) and (abs(ag.y) < 2.2) for ag in agents) else 0.0
+                haz_obs = 1.0 if any(ag.category in ("vehicle", "obstacle", "construction") and (0.0 <= ag.x <= 18.0) and (abs(ag.y) < 2.2) for ag in agents) else 0.0
                 haz_ped = 1.0 if any(ag.category == "pedestrian" and (-2.0 <= ag.x <= 20.0) and (abs(ag.y) < 4.5) for ag in agents) else 0.0
             else:
                 bev_meta = rasterize_bev_targets(agents, route_arr, future_arr)
@@ -398,6 +446,8 @@ class Bench2DriveAdapter:
                     agents=agents,
                     traffic_light_state=tl_state,
                     traffic_light_dist_m=tl_dist,
+                    sign_state=sign_state,
+                    sign_dist_m=sign_dist,
                     hazard_obstacle=haz_obs,
                     hazard_pedestrian=haz_ped,
                     nav_command=nav_cmd,

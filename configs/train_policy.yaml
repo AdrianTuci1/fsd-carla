@@ -9,12 +9,14 @@ backbone:
   out_dim: 256
 
 vector_space:
-  num_queries: 64              # 8x8 spatial BEV tokens pooled from SimpleBEV 64x64 grid
+  num_queries: 64              # 8x8 spatial BEV tokens pooled from SimpleBEV 128x128 grid
   d_model: 256
   n_layers: 3
   n_heads: 8
   temporal_frames: 4           # T = 4 frames aligned via SE(3) BEV warping
-  bev_grid_size: 64
+  bev_grid_size: 128
+  bev_out_size: 256
+  voxel_z_bins: 8
   bev_bounds:
     x_min: -16.0
     x_max: 48.0
@@ -25,10 +27,13 @@ vector_space:
 
 perception_heads:
   loss_weights:
-    bev_occ: 2.0               # Vehicles, Pedestrians, Obstacles, Drivable Corridor
-    bev_vel: 0.5               # BEV (vx, vy) for dynamic actors
-    tl_ce: 1.5                 # Traffic Light state (None / Green / Yellow / Red)
+    bev_occ: 2.0               # 256x256: Vehicles, Pedestrians, Obstacles, Drivable, Construction
+    bev_vel: 0.5               # 128x128: (vx, vy) for dynamic actors
+    voxel_occ: 1.0             # 128x128x8 FlashOcc 3D height voxel occupancy
+    tl_ce: 1.8                 # Traffic Light state (None / Green / Yellow / Red)
     tl_dist: 0.25              # Distance to affecting traffic light
+    sign_ce: 1.2               # Traffic Signs (None / Stop / Construction / SpeedLimit / Yield)
+    sign_dist: 0.20            # Distance to relevant sign
     hazard_bce: 1.0            # [obstacle_in_path, pedestrian_near]
 
 decision_policy:
@@ -53,13 +58,13 @@ pid_controller:
   stop_prob_thresh: 0.55
 
 training:
-  epochs: 20
+  epochs: 12
   batch_size: 16
   grad_accum_steps: 1
   num_workers: 8
-  prefetch_factor: 4
-  precision: bf16              # bf16 on H100/A100/A10G, fp16 on L4/T4
-  lr: 3.0e-4
+  prefetch_factor: 3
+  precision: bf16              # bf16 on L40S/A100/A10G, fp16 on L4
+  lr: 3.5e-4
   backbone_lr_scale: 0.1
   weight_decay: 1.0e-2
   warmup_steps: 300

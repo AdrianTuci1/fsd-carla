@@ -59,8 +59,16 @@ def test_bench2drive_v004_adapter_with_boxes_and_traffic_lights(tmp_path: Path) 
                         },
                         {
                             "class": "traffic_cone_obstacle",
+                            "type_id": "static.prop.constructioncone",
                             "position": [16.0, -1.0, 0.4],
                             "extent": [0.4, 0.4, 0.4],
+                        },
+                        {
+                            "class": "traffic_sign",
+                            "type_id": "traffic.stop",
+                            "position": [14.0, -2.5, 2.1],
+                            "extent": [0.5, 0.1, 0.5],
+                            "affects_ego": True,
                         },
                     ],
                 }
@@ -77,24 +85,30 @@ def test_bench2drive_v004_adapter_with_boxes_and_traffic_lights(tmp_path: Path) 
     assert len(frames) == 6
     assert frames[0].traffic_light_state == 1  # Green
     assert frames[4].traffic_light_state == 3  # Red
+    assert frames[0].sign_state == 1           # STOP sign
     assert len(frames[0].agents) == 3
     assert frames[0].hazard_obstacle == 1.0
     assert frames[0].hazard_pedestrian == 1.0
 
-    # Verify lazy loading + PolicyWindowDataset on-the-fly decoding
+    # Verify lazy loading + PolicyWindowDataset on-the-fly decoding (+ high-res front + 3D voxels)
     lazy_frames = val_ad.load_clip(val_ad.clips[0], lazy=True)
     assert lazy_frames[0].rgb_6cam is None
     assert lazy_frames[0].load_rgb_6cam().shape == (6, 288, 512, 3)
     lazy_ds = PolicyWindowDataset([lazy_frames], window_size=4)
-    assert lazy_ds[0]["images"].shape == (4, 6, 3, 288, 512)
+    item = lazy_ds[0]
+    assert item["images"].shape == (4, 6, 3, 288, 512)
+    assert item["front_rgb_hr"].shape == (3, 576, 1024)
+    assert item["voxel_occ"].shape == (8, 128, 128)
+    assert int(item["sign_state"].item()) == 1
 
     bev = rasterize_bev_targets(frames[0].agents, frames[0].route_waypoints, frames[0].expert_waypoints)
-    assert bev["bev_semantic"].shape == (4, 64, 64)
-    assert bev["bev_velocity"].shape == (2, 64, 64)
+    assert bev["bev_semantic"].shape == (5, 256, 256)
+    assert bev["bev_velocity"].shape == (2, 128, 128)
+    assert bev["voxel_occ"].shape == (8, 128, 128)
     assert bev["bev_semantic"][0].sum() > 0  # vehicle
     assert bev["bev_semantic"][1].sum() > 0  # pedestrian
-    assert bev["bev_semantic"][2].sum() > 0  # obstacle
     assert bev["bev_semantic"][3].sum() > 0  # drivable corridor
+    assert bev["bev_semantic"][4].sum() > 0  # construction zone
 
 
 def test_nuscenes_adapter_mock(tmp_path: Path) -> None:
@@ -171,10 +185,13 @@ def test_synthetic_pseudo_orbital_and_datasets() -> None:
     p_ds = PolicyWindowDataset(clips, window_size=4)
     p_item = p_ds[0]
     assert p_item["images"].shape == (4, 6, 3, 288, 512)
-    assert p_item["bev_semantic"].shape == (4, 64, 64)
-    assert p_item["bev_velocity"].shape == (2, 64, 64)
+    assert p_item["front_rgb_hr"].shape == (3, 576, 1024)
+    assert p_item["bev_semantic"].shape == (5, 256, 256)
+    assert p_item["bev_velocity"].shape == (2, 128, 128)
+    assert p_item["voxel_occ"].shape == (8, 128, 128)
     assert p_item["hazard_flags"].shape == (2,)
     assert p_item["traffic_light_state"].dtype == p_item["traffic_light_state"].long().dtype
+    assert p_item["sign_state"].dtype == p_item["sign_state"].long().dtype
 
     rv_ds = RealityViewChunkDataset(clips, chunk_frames=8, heldout_nvs_prob=0.5)
     rv_item = rv_ds[0]
