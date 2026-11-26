@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fsd-carla"
+version = "0.1.0"
+description = "Vision-Only Autonomous Driving & Interactive 360 Reality View trained on existing 6-camera datasets in the cloud"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "pillow>=10.0.0",
+    "opencv-python-headless>=4.9.0",
+    "einops>=0.7.0",
+]
+
+[project.optional-dependencies]
+train = [
+    "timm>=1.0.7",
+    "diffusers>=0.31.0",
+    "accelerate>=0.34.0",
+    "huggingface_hub>=0.25.0",
+    "hf_transfer>=0.1.8",
+    "wandb>=0.18.0",
+    "webdataset>=0.2.96",
+    "scipy>=1.12.0",
+    "tqdm>=4.66.0",
+]
+cloudrun = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "websockets>=13.0",
+    "pydantic>=2.8.0",
+]
+modal = [
+    "modal>=0.64.0",
+]
+runpod = [
+    "requests>=2.32.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+    "ruff>=0.6.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["models*", "data_pipeline*", "data_collection*", "training*", "inference*", "eval*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

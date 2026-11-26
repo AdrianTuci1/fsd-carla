@@ -1,0 +1,6 @@
+project_id            = "my-gcp-project-id"
+region                = "us-central1"
+name_prefix           = "fsd-carla"
+sim_mode              = "replay"
+container_image       = "us-central1-docker.pkg.dev/my-gcp-project-id/fsd-carla-images/cloudrun-sim:latest"
+allow_unauthenticated = true

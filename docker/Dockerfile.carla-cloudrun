@@ -1,0 +1,42 @@
+# Cloud Run GPU (NVIDIA L4) Co-Located Headless CARLA 0.9.15 + Inference WebSocket UI
+# Note: Installs LunarG Vulkan loader to match Cloud Run host NVIDIA 570+/580+ drivers.
+FROM carlasim/carla:0.9.15
+
+USER root
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080 \
+    SIM_BACKEND=carla \
+    CARLA_HOST=127.0.0.1 \
+    CARLA_PORT=2000
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip \
+    python3-dev \
+    wget \
+    gnupg \
+    ca-certificates \
+    libgl1-mesa-dri \
+    libegl1-mesa \
+    libvulkan1 \
+    vulkan-tools \
+    && wget -qO - https://packages.lunarg.com/lunarg-signing-key-pub.asc | apt-key add - \
+    && echo "deb https://packages.lunarg.com/vulkan/1.3.290 jammy main" > /etc/apt/sources.list.d/lunarg-vulkan.list || true \
+    && apt-get update && apt-get install -y --no-install-recommends libvulkan1 || true \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml /app/pyproject.toml
+RUN pip3 install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cu124 && \
+    pip3 install --no-cache-dir numpy pyyaml pillow opencv-python-headless einops fastapi "uvicorn[standard]" websockets pydantic timm
+
+COPY configs /app/configs
+COPY models /app/models
+COPY data_pipeline /app/data_pipeline
+COPY data_collection /app/data_collection
+COPY inference /app/inference
+COPY infra/scripts/entrypoint_carla_cloudrun.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+EXPOSE 8080
+CMD ["/app/entrypoint.sh"]

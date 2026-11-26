@@ -1,0 +1,76 @@
+# Sensor & Camera Geometry Configuration
+# All coordinates follow ISO 8855 right-handed Ego Frame:
+#   +X = forward, +Y = left, +Z = up (ground plane at z = 0)
+# Optical camera frame follows OpenCV: +X = right, +Y = down, +Z = forward
+
+image_size: [288, 512]   # [H, W]
+num_cameras: 6
+control_fps: 20          # Target CARLA synchronous simulation rate
+dataset_fps: 10          # Native Bench2Drive / nuScenes keyframe rate
+default_preset: bench2drive_6cam
+
+presets:
+  # Exact Bench2Drive 6-camera rig measured from anno['sensors'] (ISO right-handed)
+  bench2drive_6cam:
+    cameras:
+      - name: front
+        fov_deg: 70.0
+        pos_xyz: [0.80, 0.00, 1.60]
+        rpy_deg: [0.0, 0.0, 0.0]
+      - name: front_left
+        fov_deg: 70.0
+        pos_xyz: [0.27, 0.55, 1.60]
+        rpy_deg: [0.0, 0.0, 55.0]
+      - name: front_right
+        fov_deg: 70.0
+        pos_xyz: [0.27, -0.55, 1.60]
+        rpy_deg: [0.0, 0.0, -55.0]
+      - name: back
+        fov_deg: 110.0
+        pos_xyz: [-2.00, 0.00, 1.60]
+        rpy_deg: [0.0, 0.0, 180.0]
+      - name: back_left
+        fov_deg: 70.0
+        pos_xyz: [-0.32, 0.55, 1.60]
+        rpy_deg: [0.0, 0.0, 110.0]
+      - name: back_right
+        fov_deg: 70.0
+        pos_xyz: [-0.32, -0.55, 1.60]
+        rpy_deg: [0.0, 0.0, -110.0]
+
+  # Blueprint CARLA rig (for optional CARLA simulator closed-loop evaluation / DAgger)
+  # Note: yaw signs converted to ISO right-handed (+Y left -> positive yaw is left/CCW)
+  carla_blueprint_6cam:
+    cameras:
+      - name: cam_front_narrow
+        fov_deg: 48.0
+        pos_xyz: [1.55, 0.00, 1.55]
+        rpy_deg: [0.0, 0.0, 0.0]
+      - name: cam_front_wide
+        fov_deg: 110.0
+        pos_xyz: [1.50, 0.00, 1.55]
+        rpy_deg: [0.0, 0.0, 0.0]
+      - name: cam_front_left
+        fov_deg: 100.0
+        pos_xyz: [1.20, 0.60, 1.55]
+        rpy_deg: [0.0, 0.0, 55.0]
+      - name: cam_front_right
+        fov_deg: 100.0
+        pos_xyz: [1.20, -0.60, 1.55]
+        rpy_deg: [0.0, 0.0, -55.0]
+      - name: cam_rear_left
+        fov_deg: 100.0
+        pos_xyz: [-0.40, 0.65, 1.55]
+        rpy_deg: [0.0, 0.0, 125.0]
+      - name: cam_rear_right
+        fov_deg: 100.0
+        pos_xyz: [-0.40, -0.65, 1.55]
+        rpy_deg: [0.0, 0.0, -125.0]
+
+orbital_camera:
+  radius_m: 11.0
+  pitch_deg: -28.0
+  fov_deg: 60.0
+  target_xyz: [0.0, 0.0, 1.0]
+  width: 512
+  height: 288

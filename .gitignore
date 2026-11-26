@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Checkpoints & Datasets (never commit large binaries)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.tar.gz
+*.tar
+*.npz
+data/
+datasets/
+checkpoints/
+outputs/
+logs/
+wandb/
+
+# Infrastructure secrets & state
+.env
+.terraform/
+*.tfstate
+*.tfstate.*
+terraform.tfvars
+*.pem
+*.key
+
+# OS
+.DS_Store

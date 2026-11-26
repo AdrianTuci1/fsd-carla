@@ -1,0 +1,26 @@
+# Cloud Run GPU (NVIDIA L4) Scale-to-Zero Prototyping Service (Replay / Kinematic Mode)
+FROM pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080 \
+    SIM_BACKEND=replay_kinematic \
+    DATA_DIR=/mnt/gcs/datasets
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml /app/pyproject.toml
+RUN pip install --no-cache-dir -e ".[cloudrun,train]"
+
+COPY configs /app/configs
+COPY models /app/models
+COPY data_pipeline /app/data_pipeline
+COPY data_collection /app/data_collection
+COPY inference /app/inference
+
+EXPOSE 8080
+CMD ["sh", "-c", "uvicorn inference.app_ui:app --host 0.0.0.0 --port ${PORT:-8080} --ws-ping-interval 20 --ws-ping-timeout 20"]

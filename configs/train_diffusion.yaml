@@ -1,0 +1,58 @@
+# Module 3 (Reality View Generator: Spatio-Temporal DiT + Rectified Flow) Training Config
+seed: 42
+
+vae:
+  backend: wan21               # Options: wan21 | cogvideox | stub
+  model_id: Wan-AI/Wan2.1-T2V-1.3B-Diffusers
+  subfolder: vae
+  latent_channels: 16
+  spatial_stride: 8            # 288x512 -> 36x64
+  temporal_stride: 4           # 8 RGB frames -> 2 or 3 causal latent steps (frame-padded to 3 or framewise 8)
+  framewise_mode: true         # Keeps F_lat == 8 for exact per-frame [sin(theta), cos(theta)] alignment
+
+dit:
+  preset: prod_550m            # Options: prod_550m (~550M) | med_150m (~150M) | tiny (~2M)
+  chunk_frames: 8
+  latent_h: 36                 # 288 / 8
+  latent_w: 64                 # 512 / 8
+  in_channels: 16
+  vector_space_dim: 256
+  num_cameras: 6
+  patch_size: [1, 2, 2]
+  drop_cond_prob: 0.1          # Classifier-Free Guidance conditioning dropout
+
+supervision:
+  # Hybrid zero-collection supervision:
+  # 1) Held-out NVS: mask 1 of the 6 real cameras and predict it (100% clean pixels)
+  # 2) Pseudo-Orbital: splat 6 RGB+Depth views to (R=11m, pitch=-28deg, theta) with visibility mask
+  heldout_nvs_prob: 0.5
+  pseudo_orbital_prob: 0.5
+  sweep_theta_prob: 0.5        # Smoothly rotate theta across the 8 frames in half of chunks
+  min_valid_mask_ratio: 0.25
+
+flow_matching:
+  logit_normal_mean: 0.0
+  logit_normal_std: 1.0
+  inference_steps: 4
+  guidance_scale: 1.5
+
+training:
+  epochs: 30
+  batch_size: 4
+  grad_accum_steps: 4
+  num_workers: 4
+  precision: bf16
+  lr: 1.0e-4
+  weight_decay: 1.0e-2
+  warmup_steps: 1000
+  ema_decay: 0.999
+  grad_clip_norm: 1.0
+  gradient_checkpointing: true
+  save_every_epochs: 2
+
+distillation:
+  target_steps: 4              # 2-4 step Shortcut / Consistency Flow Distillation
+  epochs: 10
+  batch_size: 4
+  lr: 5.0e-5
+  bootstrap_ratio: 0.25        # Fraction of batch computing self-consistency target from 2x half-steps

@@ -1,0 +1,70 @@
+# Registry of Existing Open-Source 6-Camera Datasets (Zero New Collection Required)
+# Town05 is held out strictly as the Out-of-Distribution (OOD) benchmark split.
+
+splits:
+  train_towns:
+    - Town01
+    - Town02
+    - Town03
+    - Town04
+    - Town06
+    - Town07
+    - Town10HD
+    - Town11
+    - Town12
+    - Town13
+  val_towns:
+    - Town05
+
+temporal:
+  policy_window_frames: 4     # T = 4 temporal alignment frames for Module 1
+  reality_chunk_frames: 8     # F = 8 frames per Reality View chunk
+  future_waypoints: 8         # 8 predicted waypoints
+  route_waypoints: 10         # 10 future route GPS points in ego frame
+  waypoint_stride_frames: 2   # ~0.2s spacing at 10Hz
+
+datasets:
+  bench2drive_v004:
+    kind: bench2drive
+    hf_repo: rethinklab/Bench2Drive-V0.0.4
+    hf_depth_repo: rethinklab/Bench2Drive-V0.0.4-depth
+    description: "Uniform 1,100 CARLA clips (44 scenarios x 25 routes), 6 surround RGB + lossless .npz float depth @ 10Hz"
+    native_fps: 10
+    has_depth: true
+    depth_format: npz
+    camera_order: [FRONT, FRONT_LEFT, FRONT_RIGHT, BACK, BACK_LEFT, BACK_RIGHT]
+
+  bench2drive_mini:
+    kind: bench2drive
+    hf_repo: rethinklab/Bench2Drive
+    hf_depth_repo: null
+    description: "Lightweight 10-clip Bench2Drive debug/prototyping subset"
+    native_fps: 10
+    has_depth: false
+    max_clips: 10
+    camera_order: [rgb_front, rgb_front_left, rgb_front_right, rgb_back, rgb_back_left, rgb_back_right]
+
+  bench2drive_base:
+    kind: bench2drive
+    hf_repo: rethinklab/Bench2Drive
+    hf_depth_repo: null
+    description: "1,000-clip Bench2Drive Base CARLA dataset (~400 GB)"
+    native_fps: 10
+    has_depth: false
+    max_clips: 1000
+    camera_order: [rgb_front, rgb_front_left, rgb_front_right, rgb_back, rgb_back_left, rgb_back_right]
+
+  nuscenes_v1:
+    kind: nuscenes
+    description: "nuScenes 6-camera real-world urban surround dataset (transfer / domain augmentation)"
+    native_fps: 2
+    has_depth: false
+    camera_order: [CAM_FRONT, CAM_FRONT_LEFT, CAM_FRONT_RIGHT, CAM_BACK, CAM_BACK_LEFT, CAM_BACK_RIGHT]
+
+  synthetic:
+    kind: synthetic
+    description: "Procedural zero-download 6-camera + analytical depth generator for CI and instant Cloud Run demo"
+    native_fps: 10
+    has_depth: true
+    num_clips: 8
+    frames_per_clip: 40

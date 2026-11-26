@@ -1,0 +1,73 @@
+# Module 1 (Perception & Vector Space) + Module 2 (Decision Policy) Training Config
+seed: 42
+
+backbone:
+  name: convnext_tiny          # Options: convnext_tiny | dinov2_vits14 | tiny_stub
+  pretrained: true
+  freeze_backbone: false
+  unfreeze_last_n_blocks: 2    # Partial unfreeze for CARLA/driving domain adaptation
+  out_dim: 256
+
+vector_space:
+  num_queries: 64              # 8x8 spatial BEV tokens pooled from SimpleBEV 64x64 grid
+  d_model: 256
+  n_layers: 3
+  n_heads: 8
+  temporal_frames: 4           # T = 4 frames aligned via SE(3) BEV warping
+  bev_grid_size: 64
+  bev_bounds:
+    x_min: -16.0
+    x_max: 48.0
+    y_min: -24.0
+    y_max: 24.0
+    z_min: 0.0
+    z_max: 4.0
+
+perception_heads:
+  loss_weights:
+    bev_occ: 2.0               # Vehicles, Pedestrians, Obstacles, Drivable Corridor
+    bev_vel: 0.5               # BEV (vx, vy) for dynamic actors
+    tl_ce: 1.5                 # Traffic Light state (None / Green / Yellow / Red)
+    tl_dist: 0.25              # Distance to affecting traffic light
+    hazard_bce: 1.0            # [obstacle_in_path, pedestrian_near]
+
+decision_policy:
+  mode: transformer            # Options: transformer | flow (Conditional Flow Matching)
+  d_model: 256
+  n_layers: 4
+  n_heads: 8
+  dropout: 0.1
+  num_route_points: 10
+  num_waypoints: 8
+  flow_steps: 4                # Used when mode == "flow"
+
+pid_controller:
+  wheelbase_m: 2.875
+  lookahead_min_m: 3.5
+  lookahead_max_m: 12.0
+  lookahead_gain: 0.55
+  kp: 0.65
+  ki: 0.05
+  kd: 0.12
+  stop_speed_thresh_mps: 0.35
+  stop_prob_thresh: 0.55
+
+training:
+  epochs: 20
+  batch_size: 16
+  grad_accum_steps: 1
+  num_workers: 8
+  prefetch_factor: 4
+  precision: bf16              # bf16 on H100/A100/A10G, fp16 on L4/T4
+  lr: 3.0e-4
+  backbone_lr_scale: 0.1
+  weight_decay: 1.0e-2
+  warmup_steps: 300
+  grad_clip_norm: 1.0
+  val_every_epochs: 1
+  save_every_epochs: 2
+  loss_weights:
+    waypoint_smooth_l1: 1.0
+    speed_smooth_l1: 0.5
+    stop_bce: 0.5
+    kinematic_smoothness: 0.1

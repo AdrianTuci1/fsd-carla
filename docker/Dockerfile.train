@@ -1,0 +1,25 @@
+FROM pytorch/pytorch:2.4.1-cuda12.4-cudnn9-runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    HF_HUB_ENABLE_HF_TRANSFER=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /workspace
+COPY pyproject.toml /workspace/pyproject.toml
+RUN pip install --no-cache-dir -e ".[train]"
+
+COPY configs /workspace/configs
+COPY models /workspace/models
+COPY data_pipeline /workspace/data_pipeline
+COPY data_collection /workspace/data_collection
+COPY training /workspace/training
+COPY eval /workspace/eval
+COPY inference /workspace/inference
+
+ENTRYPOINT ["python3"]
