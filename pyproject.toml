@@ -48,11 +48,12 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["models*", "data_pipeline*", "data_collection*", "training*", "inference*", "eval*"]
+include = ["models*", "data_pipeline*", "data_collection*", "training*", "inference*", "eval*", "sim*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+pythonpath = ["."]
 addopts = "-v"
 
 [tool.ruff]

@@ -406,8 +406,9 @@ def _draw_telemetry_panel(
     cv2.circle(panel, (wheel_cx, wheel_cy), wheel_r, (90, 180, 255), 5, lineType=cv2.LINE_AA)
     cv2.circle(panel, (wheel_cx, wheel_cy), 11, (200, 215, 235), -1, lineType=cv2.LINE_AA)
     # ISO +steer is LEFT (counter-clockwise on screen -> negative OpenCV screen y)
+    # 3-spoke layout: vertical bottom spoke at 6 o'clock (pi) + 9 & 3 o'clock spokes; unobstructed red top marker at 12 o'clock
     ang = -float(cmd.steer) * 2.1  # up to ~120 deg visual rotation
-    for spoke_off in (0.0, math.pi * 0.5, -math.pi * 0.5):
+    for spoke_off in (math.pi, math.pi * 0.5, -math.pi * 0.5):
         a = ang - math.pi * 0.5 + spoke_off
         px = int(round(wheel_cx + math.cos(a) * (wheel_r - 4)))
         py = int(round(wheel_cy + math.sin(a) * (wheel_r - 4)))

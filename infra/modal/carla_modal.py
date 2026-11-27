@@ -1,0 +1,299 @@
+"""Modal.com Serverless CARLA 1.0 (Unreal Engine 5.8) Headless Vulkan Runner: Eval, DAgger & PPO RL."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import modal
+
+app = modal.App("fsd-carla-ue58-closed-loop")
+
+ckpt_vol = modal.Volume.from_name("fsd-carla-checkpoints", create_if_missing=True)
+wandb_secret = modal.Secret.from_name("wandb-secret")
+
+carla_image = (
+    modal.Image.from_registry("carlasim/carla:1.0", add_python="3.10")
+    .apt_install(
+        "libvulkan1",
+        "mesa-vulkan-drivers",
+        "vulkan-tools",
+        "libomp5",
+        "libgl1",
+        "libglib2.0-0",
+        "ffmpeg",
+    )
+    .pip_install(
+        "torch==2.5.1",
+        "torchvision==0.20.1",
+        extra_index_url="https://download.pytorch.org/whl/cu124",
+    )
+    .pip_install(
+        "numpy>=1.26,<2.0",
+        "pyyaml",
+        "pillow",
+        "opencv-python-headless",
+        "einops",
+        "timm",
+        "wandb",
+        "scipy",
+    )
+    .run_commands(
+        "ls -la /workspace /workspace/PythonAPI/carla/dist || true",
+        "pip install --no-cache-dir /workspace/PythonAPI/carla/dist/*cp310*.whl || pip install --no-cache-dir /workspace/PythonAPI/carla/dist/*.whl",
+    )
+    .env(
+        {
+            "NVIDIA_VISIBLE_DEVICES": "all",
+            "NVIDIA_DRIVER_CAPABILITIES": "all",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+    )
+    .add_local_dir(
+        ".",
+        remote_path="/root/project",
+        ignore=["outputs/**", "checkpoints/**", ".git/**", ".venv/**", "__pycache__/**", "*.tar*", "*.pt", "wandb/**"],
+    )
+)
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=8,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 20,
+    retries=0,
+)
+def smoke_test_carla(town: str = "Town10HD", steps: int = 10) -> dict:
+    """Boot CARLA 1.0 (UE 5.8) headless Vulkan, tick 10 sync frames across 6 bench2drive cams & save grid PNG."""
+    import subprocess
+    import sys
+    import time
+
+    import cv2
+    import numpy as np
+
+    gpu_name = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], text=True
+    ).strip()
+    diag_cmd = (
+        "echo '--- CarlaUnreal.sh ---'; cat /workspace/CarlaUnreal.sh 2>&1 || true; "
+        "echo '--- vulkaninfo --summary ---'; runuser -u carla -- bash -c 'vulkaninfo --summary 2>&1 | head -n 30'"
+    )
+    diag = subprocess.run(["bash", "-c", diag_cmd], capture_output=True, text=True, check=False)
+    print(f"[Smoke UE5.8 Diag] cwd={os.getcwd()} gpu={gpu_name}\n{diag.stdout}\n{diag.stderr}", flush=True)
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaClosedLoopEnv, CarlaServerProcess
+
+    out_dir = Path("/checkpoints/carla_eval")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_png = out_dir / "smoke_test.png"
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        env = CarlaClosedLoopEnv(host="127.0.0.1", port=2000, town=town, client_timeout_s=90.0)
+        try:
+            avail = env.client.get_available_maps()
+            print(f"[CARLA 1.0 UE5.8] Available maps: {avail} | active_town={env.town}", flush=True)
+            sample, info = env.reset(route_idx=0, town=env.town, num_vehicles=10, num_pedestrians=6, max_steps=steps + 5)
+            t0 = time.perf_counter()
+            for _ in range(steps):
+                sample, _rew, _done, info = env.step(0.0, 0.35, 0.0)
+            elapsed = time.perf_counter() - t0
+            cam_means = [round(float(sample.rgb_6cam[i].mean()), 2) for i in range(6)]
+            assert all(m > 5.0 for m in cam_means), f"Detected dark/empty camera frames: {cam_means}"
+
+            top = np.hstack([sample.rgb_6cam[0], sample.rgb_6cam[1], sample.rgb_6cam[2]])
+            bot = np.hstack([sample.rgb_6cam[4], sample.rgb_6cam[3], sample.rgb_6cam[5]])
+            grid = np.vstack([top, bot])
+            cv2.imwrite(str(out_png), cv2.cvtColor(grid, cv2.COLOR_RGB2BGR))
+            ckpt_vol.commit()
+            res = {
+                "engine": "CARLA 1.0 (UE 5.8)",
+                "town": env.town,
+                "steps": steps,
+                "sim_fps": round(steps / max(elapsed, 1e-3), 2),
+                "cam_means": cam_means,
+                "route_length_m": round(float(info["route_length_m"]), 1),
+                "smoke_png": str(out_png),
+            }
+            print("SMOKE TEST OK:", res, flush=True)
+            return res
+        finally:
+            env.close()
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=8,
+    memory=32768,
+    secrets=[wandb_secret],
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 60,
+)
+def eval_closed_loop(
+    ckpt_name: str = "policy_best.pt",
+    tag: str = "baseline",
+    town: str = "Town10HD",
+    num_routes: int = 6,
+    max_steps: int = 400,
+    record_video: bool = True,
+) -> dict:
+    """Run live closed-loop evaluation + optional 60s cockpit video inside CARLA 1.0 (UE 5.8)."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from eval.carla_closed_loop_eval import evaluate_closed_loop_carla
+    from sim.carla_env import CarlaServerProcess
+
+    ckpt_path = f"/checkpoints/policy/{ckpt_name}"
+    out_dir = f"/checkpoints/carla_eval/{tag}"
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        summary = evaluate_closed_loop_carla(
+            policy_ckpt=ckpt_path,
+            town=town,
+            num_routes=num_routes,
+            max_steps_per_route=max_steps,
+            host="127.0.0.1",
+            port=2000,
+            output_dir=out_dir,
+            record_video=record_video,
+            video_frames=600,
+            tag=tag,
+        )
+    ckpt_vol.commit()
+    print(f"EVAL SUMMARY [{tag}]:", {k: v for k, v in summary.items() if k != "routes"}, flush=True)
+    return summary
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=12,
+    memory=49152,
+    secrets=[wandb_secret],
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 120,
+)
+def run_dagger(
+    base_ckpt_name: str = "policy_best.pt",
+    output_ckpt_name: str = "policy_dagger.pt",
+    town: str = "Town10HD",
+    iterations: int = 4,
+    episodes_per_iter: int = 6,
+    max_steps: int = 320,
+    wandb_project: str = "fsd-carla",
+) -> dict:
+    """Run interactive CARLA 1.0 (UE 5.8) closed-loop DAgger on L40S and commit policy_dagger.pt."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaServerProcess
+    from training.collect_dagger import run_dagger_training
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = run_dagger_training(
+            base_ckpt=f"/checkpoints/policy/{base_ckpt_name}",
+            output_ckpt=f"/checkpoints/policy/{output_ckpt_name}",
+            carla_host="127.0.0.1",
+            carla_port=2000,
+            towns=(town,),
+            iterations=iterations,
+            episodes_per_iter=episodes_per_iter,
+            max_steps=max_steps,
+            wandb_project=wandb_project,
+            on_iter_end=lambda _it, _s: ckpt_vol.commit(),
+        )
+    ckpt_vol.commit()
+    print("DAGGER COMPLETE:", res, flush=True)
+    return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=12,
+    memory=49152,
+    secrets=[wandb_secret],
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 180,
+)
+def run_ppo_rl(
+    base_ckpt_name: str = "policy_dagger.pt",
+    output_ckpt_name: str = "policy_rl_ppo.pt",
+    town: str = "Town10HD",
+    num_updates: int = 10,
+    rollout_steps: int = 384,
+    max_ep_steps: int = 300,
+    wandb_project: str = "fsd-carla",
+) -> dict:
+    """Run KL-anchored PPO Reinforcement Learning in live CARLA 1.0 (UE 5.8) on L40S."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaServerProcess
+    from training.train_rl_ppo import run_ppo_training
+
+    base_path = Path(f"/checkpoints/policy/{base_ckpt_name}")
+    if not base_path.is_file():
+        base_path = Path("/checkpoints/policy/policy_best.pt")
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = run_ppo_training(
+            base_ckpt=base_path,
+            output_ckpt=f"/checkpoints/policy/{output_ckpt_name}",
+            carla_host="127.0.0.1",
+            carla_port=2000,
+            towns=(town,),
+            num_updates=num_updates,
+            rollout_steps=rollout_steps,
+            max_ep_steps=max_ep_steps,
+            wandb_project=wandb_project,
+            on_update_end=lambda _u, _r: ckpt_vol.commit(),
+        )
+    ckpt_vol.commit()
+    print("PPO RL COMPLETE:", res, flush=True)
+    return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=10,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 45,
+)
+def render_showcase_2m30s(ckpt_name: str = "policy_rl_ppo.pt", town: str = "Town10HD") -> dict:
+    """Render 2m30s (1,500-frame) 6-scenario CARLA 1.0 UE 5.8 cockpit showcase under <9.4MB for README."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from eval.carla_showcase_2m30s import render_ue58_showcase_2m30s
+    from sim.carla_env import CarlaServerProcess
+
+    ckpt_path = Path(f"/checkpoints/policy/{ckpt_name}")
+    if not ckpt_path.is_file():
+        ckpt_path = Path("/checkpoints/policy/policy_dagger.pt")
+    if not ckpt_path.is_file():
+        ckpt_path = Path("/checkpoints/policy/policy_best.pt")
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = render_ue58_showcase_2m30s(
+            policy_ckpt=ckpt_path,
+            town=town,
+            host="127.0.0.1",
+            port=2000,
+            output_dir="/checkpoints/carla_showcase",
+        )
+    ckpt_vol.commit()
+    return res

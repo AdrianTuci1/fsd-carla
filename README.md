@@ -1,12 +1,8 @@
 # FSD-CARLA: Vision-Only Autonomous Driving & Interactive 360° Reality View
 
-<p align="center">
-  <video src="assets/fsd_decision_demo.mp4" poster="assets/fsd_decision_demo_poster.png" controls muted playsinline width="100%"></video>
-</p>
+https://github.com/user-attachments/assets/2451e694-4f89-4cd3-88fe-6921cfe8c400
 
-[![FSD-CARLA Decision Cockpit Demo — 6 Cameras + HD BEV + Steering & Safety Shield (Click to play)](assets/fsd_decision_demo_poster.png)](assets/fsd_decision_demo.mp4)
-
-> **Live Decision Cockpit (60s, 720p H.264 — 4.5 MB)**: 6 synchronized RGB cameras + 2.5× front traffic-light zoom (left), 1:1 metric Bird's-Eye View showing ego wheels, road boundaries, actors, GPS Maps route & PurePursuit lookahead `Ld` (center), and Traffic-Light / Steering Wheel / Pedal / Safety Shield telemetry (right).
+> **Live CARLA 1.0 (Unreal Engine 5.8) Decision Cockpit Showcase (2m 30s / 150.0s, 720p H.264 — 6.24 MB)** ([backup MP4](assets/fsd_carla_ue58_showcase.mp4) · [poster](assets/fsd_carla_ue58_showcase_poster.png)): 6 live UE 5.8 closed-loop chapters in `Town10HD` — **1. Heavy Traffic**, **2. Heavy Rain**, **3. Pedestrian Crosswalk Stop & Go**, **4. Construction Work-Zone & Cones**, **5. Dynamic Overtaking**, **6. Autonomous Reverse Parking (`GEAR: R`)** — showing 6 synchronized RGB cameras + 2.5× front zoom, 1:1 metric HD Bird's-Eye View (`48m × 64m`), PurePursuit steering wheel gauge, pedal bars, and Safety Shield telemetry.
 
 End-to-end modular vision-only autonomous driving system combining **closed-loop control (24+ FPS)** from 6 synchronized RGB cameras, an interactive **360° Reality View** generated in 8-frame chunks (`~150–200 ms` distilled), and a **sub-millisecond deterministic geometric overlay** (predicted trajectory ribbon, directional chevrons, and 3D ego car with steered front wheels & brake lights).
 

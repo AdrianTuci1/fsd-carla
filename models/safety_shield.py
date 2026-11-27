@@ -30,8 +30,8 @@ class SafetyShield:
         stop_sign_prob_thresh: float = 0.55,
         stop_sign_max_dist_m: float = 14.0,
         ped_prob_thresh: float = 0.45,
-        veh_obs_prob_thresh: float = 0.50,
-        corridor_half_width_m: float = 1.6,
+        veh_obs_prob_thresh: float = 0.55,
+        corridor_half_width_m: float = 1.15,
     ) -> None:
         self.max_decel_mps2 = max_decel_mps2
         self.red_light_prob_thresh = red_light_prob_thresh
@@ -66,7 +66,7 @@ class SafetyShield:
             for alpha in (0.0, 0.5, 1.0):
                 c = p0 + alpha * tangent
                 dist_m = float(np.linalg.norm(c))
-                if dist_m > 18.0 or c[0] < 1.0:
+                if dist_m > 14.0 or c[0] < 1.8:
                     continue
                 for lat in (-self.corridor_half_width_m * 0.7, 0.0, self.corridor_half_width_m * 0.7):
                     q = c + lat * normal
@@ -86,11 +86,11 @@ class SafetyShield:
                     if c_dim >= 5 and bev_semantic_probs[4, ri, ci] >= self.veh_obs_prob_thresh and dist_m < min_const_dist:
                         min_const_dist = dist_m
 
-        if min_ped_dist < 16.0:
+        if min_ped_dist < 14.0:
             return "PEDESTRIAN_IN_PATH", min_ped_dist
-        if min_obs_dist < 14.0:
+        if min_obs_dist < 11.0:
             return "OBSTACLE_IN_PATH", min_obs_dist
-        if min_const_dist < 16.0:
+        if min_const_dist < 14.0:
             return "WORK_ZONE", min_const_dist
         return "CLEAR", -1.0
 
@@ -151,13 +151,13 @@ class SafetyShield:
         # 3. BEV Pedestrian / Vehicle / Obstacle / Construction corridor check
         bev_reason, bev_dist = self._check_corridor_occupancy(waypoints_ego, bev_semantic_probs)
         if bev_reason != "CLEAR":
-            stop_margin = max(0.0, bev_dist - 3.5)
+            stop_margin = max(0.0, bev_dist - 3.8)
             v_limit = math.sqrt(2.0 * self.max_decel_mps2 * stop_margin)
-            if bev_dist < 5.5:
+            if bev_dist < 4.2:
                 v_limit = 0.0
                 safe_stop = max(safe_stop, 0.98)
             else:
-                safe_stop = max(safe_stop, 0.75 if v_limit < 1.2 else safe_stop)
+                safe_stop = max(safe_stop, 0.70 if v_limit < 0.8 else safe_stop)
             if bev_reason == "WORK_ZONE":
                 v_limit = min(v_limit, 7.0)
             if v_limit < safe_speed or reason == "CLEAR":

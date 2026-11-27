@@ -160,6 +160,7 @@ class AutonomousDrivingEngine:
         calibs: list[CameraCalibration],
         front_rgb_hr: np.ndarray | None = None,
         return_xai: bool = True,
+        dt: float = 0.05,
     ) -> dict:
         """Execute Modules 1 (with 256x256 BEV/Voxels/TL/Signs/Hazard) + 2 + PID + XAI attribution."""
         t0 = time.perf_counter()
@@ -248,8 +249,13 @@ class AutonomousDrivingEngine:
         )
         tgt_speed = safe.target_speed
         stop_prob = safe.stop_prob
+        # Break causal inertia trap: when SafetyShield is strictly CLEAR (no red light/STOP/pedestrian/vehicle ahead)
+        # and forward route exists, do not stay locked at 0 km/h
+        if safe.reason == "CLEAR" and ego_speed < 1.2 and float(wps[-1, 0]) > 2.5:
+            tgt_speed = max(tgt_speed, 3.2)
+            stop_prob = min(stop_prob, 0.30)
 
-        cmd = self.pid.step(wps, tgt_speed, ego_speed, stop_prob=stop_prob)
+        cmd = self.pid.step(wps, tgt_speed, ego_speed, stop_prob=stop_prob, dt=dt)
         t_pol = (time.perf_counter() - t1) * 1000.0
 
         top_anchors: list[list[float]] = []
@@ -267,6 +273,7 @@ class AutonomousDrivingEngine:
             "target_speed": tgt_speed,
             "stop_prob": stop_prob,
             "safety_reason": safe.reason,
+            "min_hazard_dist_m": safe.min_hazard_dist_m,
             "steer": cmd.steer,
             "throttle": cmd.throttle,
             "brake": cmd.brake,

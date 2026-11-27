@@ -92,24 +92,46 @@ class ReplayKinematicBackend:
 
 
 class CarlaLiveBackend:
-    """Connects to co-located or remote CARLA 0.9.15 headless server (Cloud Run / GCE L4)."""
+    """Connects to co-located or remote CARLA 0.9.16 headless server via CarlaClosedLoopEnv."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 2000) -> None:
-        from data_collection.carla_collector import CarlaCollector
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 2000,
+        town: str = "Town05",
+        env=None,
+    ) -> None:
+        if env is not None:
+            self.env = env
+        else:
+            from sim.carla_env import CarlaClosedLoopEnv
 
-        self.collector = CarlaCollector(host=host, port=port)
-        self.collector.connect(town="Town05")
-        self.fallback = ReplayKinematicBackend(dataset_kind="synthetic")
+            self.env = CarlaClosedLoopEnv(host=host, port=port, town=town)
+        self.town = town
+        self.last_reward: float = 0.0
+        self.last_done: bool = False
+        self.last_info: dict = {}
 
     @property
     def scenario_names(self) -> list[str]:
-        return ["Town05_CARLA_Live"]
+        return [f"{self.town}_CARLA_Live"]
 
     def reset(self, clip_idx: int = 0) -> FrameSample:
-        return self.fallback.reset(clip_idx)
+        sample, info = self.env.reset(route_idx=clip_idx, town=self.town)
+        self.last_reward = 0.0
+        self.last_done = False
+        self.last_info = info
+        return sample
 
     def step(self, steer: float, throttle: float, brake: float) -> FrameSample:
-        return self.fallback.step(steer, throttle, brake)
+        sample, reward, done, info = self.env.step(steer, throttle, brake)
+        self.last_reward = reward
+        self.last_done = done
+        self.last_info = info
+        return sample
+
+    def close(self) -> None:
+        self.env.close()
 
 
 def create_sim_backend(
