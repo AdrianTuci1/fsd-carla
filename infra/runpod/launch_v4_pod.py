@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 import urllib.request
 from pathlib import Path
 
 RUNPOD_GQL = "https://api.runpod.io/graphql"
+CARLA_LAYER_DIGEST = "sha256:fe7029fbc9e0563489cc94d7db43ac6eb90e53bb86c324eadcd27f51bb483b37"
 
 
 def _load_env_key(name: str, env_file: Path = Path(".env")) -> str:
@@ -78,7 +80,7 @@ def check_gpu_stock(key: str) -> dict:
     return _gql(key, q)
 
 
-def launch_pod(key: str, stage: str = "all", episodes: int = 150, cloud_type: str = "COMMUNITY") -> dict:
+def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
     pub_key = _read_local_ssh_pubkey()
     wb_key = _find_wandb_key()
     env_vars = [
@@ -91,22 +93,6 @@ def launch_pod(key: str, stage: str = "all", episodes: int = 150, cloud_type: st
         env_vars.append({"key": "WANDB_API_KEY", "value": wb_key})
         env_vars.append({"key": "WANDB_BASE_URL", "value": "https://api.forge.coreweave.com"})
 
-    setup_cmd = (
-        "mkdir -p /var/run/sshd ~/.ssh /workspace/data_vol && "
-        "echo \"$PUBLIC_KEY\" >> ~/.ssh/authorized_keys && chmod 700 ~/.ssh && chmod 600 ~/.ssh/authorized_keys && "
-        "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
-        "openssh-server git tmux python3-pip libvulkan1 mesa-vulkan-drivers vulkan-tools libomp5 libgl1 libglib2.0-0 ffmpeg && "
-        "/usr/sbin/sshd && "
-        "pip3 install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
-        "pip3 install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm wandb scipy && "
-        "(pip3 install --no-cache-dir -q /workspace/PythonAPI/carla/dist/*cp310*.whl || pip3 install --no-cache-dir -q /workspace/PythonAPI/carla/dist/*.whl || true) && "
-        "git clone https://github.com/AdrianTuci1/fsd-carla.git /workspace/fsd-carla && "
-        f"cd /workspace/fsd-carla && nohup python3 -m training.train_v4_pipeline --stage {stage} --episodes {episodes} "
-        "--dataset-dir /workspace/data_vol/ue58_v4_dataset --out-dir /workspace/data_vol/v4_outputs "
-        "> /workspace/data_vol/v4_pipeline.log 2>&1 & "
-        "tail -f /dev/null"
-    )
-
     mut = """mutation($input: PodFindAndDeployOnDemandInput!) {
       podFindAndDeployOnDemand(input: $input) {
         id name desiredStatus imageName machine { podHostId }
@@ -115,16 +101,15 @@ def launch_pod(key: str, stage: str = "all", episodes: int = 150, cloud_type: st
     inp = {
         "cloudType": cloud_type,
         "gpuCount": 1,
-        "volumeInGb": 85,
-        "containerDiskInGb": 55,
+        "volumeInGb": 120,
+        "containerDiskInGb": 40,
         "minVcpuCount": 8,
         "minMemoryInGb": 32,
         "gpuTypeId": "NVIDIA A40",
         "name": "fsd-carla-v4-a40",
-        "imageName": "carlasim/carla:1.0",
-        "dockerArgs": f"bash -lc {json.dumps(setup_cmd)}",
+        "imageName": "runpod/pytorch:2.2.1-py3.10-cuda12.1.1-devel-ubuntu22.04",
         "ports": "22/tcp",
-        "volumeMountPath": "/workspace/data_vol",
+        "volumeMountPath": "/workspace",
         "startSsh": True,
         "env": env_vars,
     }
@@ -146,30 +131,122 @@ def terminate_pod(key: str, pod_id: str) -> dict:
     return _gql(key, mut, {"id": pod_id})
 
 
-def _ssh_info(pod: dict) -> tuple[str, int] | None:
+def _ssh_info(pod: dict) -> tuple[str, int]:
     rt = pod.get("runtime") or {}
     for p in rt.get("ports") or []:
         if p.get("privatePort") == 22 and p.get("isIpPublic") and p.get("ip") and p.get("publicPort"):
             return str(p["ip"]), int(p["publicPort"])
-    return None
+    raise RuntimeError(f"SSH not ready yet: {pod.get('desiredStatus')}")
+
+
+def _run_ssh(ip: str, port: int, remote_cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-p", str(port), f"root@{ip}", remote_cmd],
+        check=check,
+    )
+
+
+def _bootstrap_script() -> str:
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+set -a
+[ -f /etc/rp_environment ] && source /etc/rp_environment
+set +a
+
+echo "[Bootstrap] Installing system Vulkan/GL/ffmpeg deps..."
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \\
+  libvulkan1 mesa-vulkan-drivers vulkan-tools libomp5 libsdl2-2.0-0 libgl1 libglib2.0-0 ffmpeg xdg-user-dirs curl git
+
+id carla >/dev/null 2>&1 || useradd -m carla
+
+if [ ! -f /workspace/CarlaUnreal.sh ]; then
+  echo "[Bootstrap] Streaming CARLA 1.0 (UE 5.8) layer into /workspace..."
+  TOK=$(python3 -c 'import json, urllib.request; print(json.loads(urllib.request.urlopen("https://auth.docker.io/token?service=registry.docker.io&scope=repository:carlasim/carla:pull").read())["token"])')
+  curl -fSL -H "Authorization: Bearer $TOK" \\
+    "https://registry-1.docker.io/v2/carlasim/carla/blobs/{CARLA_LAYER_DIGEST}" \\
+    | tar -xz -C /
+fi
+
+test -f /workspace/CarlaUnreal.sh
+chown -R carla:carla /workspace/CarlaUnreal* /workspace/Engine /workspace/PythonAPI
+chmod +x /workspace/CarlaUnreal.sh
+
+echo "[Bootstrap] Installing Python deps & CARLA wheel..."
+pip install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
+pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm wandb scipy
+pip install --no-cache-dir -q /workspace/PythonAPI/carla/dist/*cp310*.whl
+
+if [ ! -d /root/fsd-carla/.git ]; then
+  git clone https://github.com/AdrianTuci1/fsd-carla.git /root/fsd-carla
+else
+  git -C /root/fsd-carla pull --ff-only
+fi
+
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d || true
+runuser -u carla -- vulkaninfo --summary 2>&1 | head -n 30 || true
+echo "BOOTSTRAP_DONE"
+"""
+
+
+def bootstrap_pod(ip: str, port: int, background: bool = False) -> None:
+    script = _bootstrap_script()
+    cmd = f"cat > /root/bootstrap_v4.sh << 'EOF_BOOTSTRAP'\n{script}\nEOF_BOOTSTRAP\nchmod +x /root/bootstrap_v4.sh && "
+    if background:
+        cmd += "nohup bash /root/bootstrap_v4.sh > /workspace/bootstrap.log 2>&1 < /dev/null &"
+    else:
+        cmd += "bash /root/bootstrap_v4.sh | tee /workspace/bootstrap.log"
+    _run_ssh(ip, port, cmd, check=True)
+
+
+def start_pipeline(ip: str, port: int, stage: str = "all", episodes: int = 150) -> None:
+    remote_cmd = (
+        "bash -lc "
+        + shlex.quote(
+            "set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; "
+            f"cd /root/fsd-carla && nohup python3 -u -m training.train_v4_pipeline "
+            f"--stage {shlex.quote(stage)} --episodes {int(episodes)} "
+            "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs "
+            "> /workspace/v4_pipeline.log 2>&1 < /dev/null &"
+        )
+    )
+    _run_ssh(ip, port, remote_cmd, check=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RunPod NVIDIA A40 Manager for FSD-CARLA V4")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("stock")
+
     lp = sub.add_parser("launch")
-    lp.add_argument("--stage", default="all")
-    lp.add_argument("--episodes", type=int, default=150)
     lp.add_argument("--cloud", choices=("COMMUNITY", "SECURE", "ALL"), default="COMMUNITY")
+
     sp = sub.add_parser("status")
     sp.add_argument("--pod-id", required=True)
+
+    bp = sub.add_parser("bootstrap")
+    bp.add_argument("--pod-id", required=True)
+    bp.add_argument("--bg", action="store_true")
+
+    pp = sub.add_parser("start-pipeline")
+    pp.add_argument("--pod-id", required=True)
+    pp.add_argument("--stage", default="all")
+    pp.add_argument("--episodes", type=int, default=150)
+
+    sshp = sub.add_parser("ssh")
+    sshp.add_argument("--pod-id", required=True)
+    sshp.add_argument("remote_cmd")
+
     logp = sub.add_parser("logs")
     logp.add_argument("--pod-id", required=True)
     logp.add_argument("--lines", type=int, default=40)
+    logp.add_argument("--log-file", default="/workspace/v4_pipeline.log")
+
     dlp = sub.add_parser("download")
     dlp.add_argument("--pod-id", required=True)
     dlp.add_argument("--local-dir", default="outputs/v4_runpod")
+
     tp = sub.add_parser("terminate")
     tp.add_argument("--pod-id", required=True)
 
@@ -179,30 +256,26 @@ def main() -> None:
     if args.cmd == "stock":
         print(json.dumps(check_gpu_stock(key), indent=2))
     elif args.cmd == "launch":
-        pod = launch_pod(key, stage=args.stage, episodes=args.episodes, cloud_type=args.cloud)
-        print(json.dumps(pod, indent=2))
+        print(json.dumps(launch_pod(key, cloud_type=args.cloud), indent=2))
     elif args.cmd == "status":
         print(json.dumps(get_pod(key, args.pod_id), indent=2))
+    elif args.cmd == "bootstrap":
+        ip, port = _ssh_info(get_pod(key, args.pod_id))
+        bootstrap_pod(ip, port, background=args.bg)
+    elif args.cmd == "start-pipeline":
+        ip, port = _ssh_info(get_pod(key, args.pod_id))
+        start_pipeline(ip, port, stage=args.stage, episodes=args.episodes)
+    elif args.cmd == "ssh":
+        ip, port = _ssh_info(get_pod(key, args.pod_id))
+        _run_ssh(ip, port, args.remote_cmd, check=False)
     elif args.cmd == "logs":
-        pod = get_pod(key, args.pod_id)
-        info = _ssh_info(pod)
-        if not info:
-            print("SSH not ready yet:", pod.get("desiredStatus"))
-            sys.exit(1)
-        ip, port = info
-        subprocess.run(
-            ["ssh", "-o", "StrictHostKeyChecking=no", "-p", str(port), f"root@{ip}", f"tail -n {args.lines} /workspace/data_vol/v4_pipeline.log"],
-            check=False,
-        )
+        ip, port = _ssh_info(get_pod(key, args.pod_id))
+        _run_ssh(ip, port, f"tail -n {int(args.lines)} {shlex.quote(args.log_file)}", check=False)
     elif args.cmd == "download":
-        pod = get_pod(key, args.pod_id)
-        info = _ssh_info(pod)
-        if not info:
-            raise RuntimeError("SSH endpoint unavailable")
-        ip, port = info
+        ip, port = _ssh_info(get_pod(key, args.pod_id))
         Path(args.local_dir).mkdir(parents=True, exist_ok=True)
         subprocess.run(
-            ["scp", "-o", "StrictHostKeyChecking=no", "-P", str(port), "-r", f"root@{ip}:/workspace/data_vol/v4_outputs/.", args.local_dir],
+            ["scp", "-o", "StrictHostKeyChecking=no", "-P", str(port), "-r", f"root@{ip}:/workspace/v4_outputs/.", args.local_dir],
             check=True,
         )
     elif args.cmd == "terminate":
