@@ -40,6 +40,7 @@ class PolicySystem(nn.Module):
             pretrained=use_pretrained,
             freeze_backbone=bb["freeze_backbone"],
             unfreeze_last_n_blocks=bb["unfreeze_last_n_blocks"],
+            fpn_stride=int(bb.get("fpn_stride", 16)),
         )
         self.vector_space = VectorSpaceEncoder(
             num_queries=vs["num_queries"],
@@ -51,6 +52,9 @@ class PolicySystem(nn.Module):
             bev_grid_size=vs.get("bev_grid_size", 128),
             bev_out_size=vs.get("bev_out_size", 256),
             voxel_z_bins=vs.get("voxel_z_bins", 8),
+            in_feat_dim=vs.get("in_feat_dim", bb["out_dim"]),
+            lift_channels=int(vs.get("lift_channels", 64)),
+            use_depth_lifting=bool(vs.get("use_depth_lifting", False)),
         )
         self.policy = DecisionPolicy(
             d_model=dp["d_model"],

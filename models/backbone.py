@@ -37,10 +37,12 @@ class MultiCamBackbone(nn.Module):
         pretrained: bool = True,
         freeze_backbone: bool = False,
         unfreeze_last_n_blocks: int = 2,
+        fpn_stride: int = 16,
     ) -> None:
         super().__init__()
         self.name = name
         self.out_dim = out_dim
+        self.fpn_stride = int(fpn_stride)
 
         # ImageNet normalization buffers
         self.register_buffer(
@@ -75,13 +77,19 @@ class MultiCamBackbone(nn.Module):
             import timm
 
             self.target_hw = None
+            out_idx = (-4, -3, -2, -1) if self.fpn_stride == 4 else ((-3, -2, -1) if self.fpn_stride == 8 else (-2, -1))
             self.encoder = timm.create_model(
                 "convnext_tiny.fb_in22k_ft_in1k_384",
                 pretrained=pretrained,
                 features_only=True,
-                out_indices=(-2, -1),  # stride-16 (384ch, 18x32) + stride-32 (768ch, 9x16)
+                out_indices=out_idx,
             )
-            self.feat_channels = 384
+            self.feat_channels = 96 if self.fpn_stride == 4 else (192 if self.fpn_stride == 8 else 384)
+            if self.fpn_stride == 4:
+                self.lat4 = nn.Conv2d(96, out_dim, kernel_size=1, bias=False)
+                self.lat8 = nn.Conv2d(192, out_dim, kernel_size=1, bias=False)
+            elif self.fpn_stride == 8:
+                self.lat8 = nn.Conv2d(192, out_dim, kernel_size=1, bias=False)
             self.lat16 = nn.Conv2d(384, out_dim, kernel_size=1, bias=False)
             self.lat32 = nn.Conv2d(768, out_dim, kernel_size=1, bias=False)
             self.proj = nn.Sequential(
@@ -111,6 +119,12 @@ class MultiCamBackbone(nn.Module):
                 for p in stage.parameters():
                     p.requires_grad = True
         elif hasattr(self.encoder, "stages_3"):
+            if unfreeze_last_n >= 3 and hasattr(self.encoder, "stages_1"):
+                for p in self.encoder.stages_1.parameters():
+                    p.requires_grad = True
+                if hasattr(self.encoder, "norm_1"):
+                    for p in self.encoder.norm_1.parameters():
+                        p.requires_grad = True
             if unfreeze_last_n >= 2 and hasattr(self.encoder, "stages_2"):
                 for p in self.encoder.stages_2.parameters():
                     p.requires_grad = True
@@ -147,10 +161,21 @@ class MultiCamBackbone(nn.Module):
             patch_tokens = tokens[:, -hf * wf :, :]
             feat = patch_tokens.transpose(1, 2).reshape(b * n_cam, self.feat_channels, hf, wf)
         elif self.name == "convnext_tiny":
-            f16, f32 = self.encoder(x)
-            p16 = self.lat16(f16)
-            p32 = F.interpolate(self.lat32(f32), size=f16.shape[-2:], mode="bilinear", align_corners=False)
-            feat = p16 + p32
+            feats_ms = self.encoder(x)
+            if self.fpn_stride == 4:
+                f4, f8, f16, f32 = feats_ms
+                p16 = self.lat16(f16) + F.interpolate(self.lat32(f32), size=f16.shape[-2:], mode="bilinear", align_corners=False)
+                p8 = self.lat8(f8) + F.interpolate(p16, size=f8.shape[-2:], mode="bilinear", align_corners=False)
+                feat = self.lat4(f4) + F.interpolate(p8, size=f4.shape[-2:], mode="bilinear", align_corners=False)
+            elif self.fpn_stride == 8:
+                f8, f16, f32 = feats_ms
+                p16 = self.lat16(f16) + F.interpolate(self.lat32(f32), size=f16.shape[-2:], mode="bilinear", align_corners=False)
+                feat = self.lat8(f8) + F.interpolate(p16, size=f8.shape[-2:], mode="bilinear", align_corners=False)
+            else:
+                f16, f32 = feats_ms
+                p16 = self.lat16(f16)
+                p32 = F.interpolate(self.lat32(f32), size=f16.shape[-2:], mode="bilinear", align_corners=False)
+                feat = p16 + p32
         else:
             feat = self.encoder(x)
 

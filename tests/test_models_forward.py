@@ -161,6 +161,32 @@ def test_module1_vector_space_perception_and_xai() -> None:
     assert torch.isfinite(p_loss)
     assert "loss_tl" in p_metrics and "loss_sign" in p_metrics and "loss_voxel_occ" in p_metrics
 
+    # V4 checks: BEVDepth lifting + 2D TL/Ped heatmap loss + ConvNeXt Stride-4 FPN (72x128)
+    vs_v4 = VectorSpaceEncoder(
+        num_queries=64, d_model=64, n_layers=1, n_heads=4, temporal_frames=4,
+        bev_grid_size=128, bev_out_size=256, voxel_z_bins=8, in_feat_dim=64,
+        lift_channels=32, use_depth_lifting=True,
+    )
+    f_stride4 = torch.rand(1, 1, 6, 64, 72, 128)
+    rays_s4 = compute_static_camera_rays(calibs, 72, 128)
+    t_v4 = vs_v4(f_stride4, rays_s4, nav_map=nav_map[:1])
+    p_v4 = vs_v4.predict_perception(t_v4, front_cam_feats=f_stride4[:, -1, 0], front_rgb=front_hr[:1])
+    assert "tl_2d_logits" in p_v4 and "ped_2d_logits" in p_v4 and "depth_logits" in p_v4
+    v4_batch = {
+        k: v[:1] for k, v in dummy_batch.items()
+    }
+    v4_batch["depth_6cam_low"] = torch.full((1, 6, 72, 128), 12.0)
+    v4_batch["tl_2d_hm"] = torch.zeros(1, 3, 24, 64)
+    v4_batch["ped_2d_hm"] = torch.zeros(1, 1, 24, 64)
+    v4_loss, v4_m = vs_v4.compute_perception_loss(p_v4, v4_batch)
+    assert torch.isfinite(v4_loss) and "loss_depth" in v4_m and "loss_tl_2d" in v4_m
+
+    import importlib.util
+    if importlib.util.find_spec("timm") is not None:
+        bb_s4 = MultiCamBackbone(name="convnext_tiny", out_dim=128, pretrained=False, fpn_stride=4)
+        f_bb4 = bb_s4(torch.rand(1, 6, 3, 288, 512))
+        assert f_bb4.shape == (1, 6, 128, 72, 128)
+
     # Streaming inference step with SE(3) BEV warping
     vs.temporal_queue.reset()
     s1 = vs.encode_single_frame(feats_seq[:, -1], rays, nav_map=nav_map, use_streaming_temporal=True)

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from inference.app_ui import app
 from inference.engine import AutonomousDrivingEngine
 from inference.sim_backend import ReplayKinematicBackend
-from eval.render_decision_video import render_cockpit_frame
+from eval.render_decision_video import BEVVisualSmoother, render_cockpit_frame
 from models.pid_controller import ControlCommand
 from models.safety_shield import SafetyOutput
 
@@ -74,10 +74,15 @@ def test_render_cockpit_frame_shape() -> None:
 
     backend = ReplayKinematicBackend(dataset_kind="synthetic")
     frame = backend.reset(0)
+    smoother = BEVVisualSmoother(alpha=0.65)
+    sm_sem, sm_vox = smoother.smooth(
+        np.zeros((8, 256, 256), dtype=np.float32),
+        np.ones((8, 128, 128), dtype=np.float32) * 0.6,
+    )
     hd = render_cockpit_frame(
         frame=frame,
         rgb_6cam=frame.rgb_6cam,
-        pred_sem_probs=np.zeros((8, 256, 256), dtype=np.float32),
+        pred_sem_probs=sm_sem,
         pred_waypoints=frame.expert_waypoints,
         raw_target_speed=5.5,
         tl_probs=np.array([0.1, 0.1, 0.1, 0.7], dtype=np.float32),
@@ -91,7 +96,7 @@ def test_render_cockpit_frame_shape() -> None:
         total_s=60.0,
         sign_probs=np.array([0.1, 0.7, 0.1, 0.05, 0.05], dtype=np.float32),
         sign_dist_m=11.0,
-        pred_vox_probs=np.ones((8, 128, 128), dtype=np.float32) * 0.6,
+        pred_vox_probs=sm_vox,
     )
     assert hd.shape == (1080, 1920, 3)
     assert hd.dtype == np.uint8

@@ -45,6 +45,13 @@ class AutonomousDrivingEngine:
         self.use_fp16 = self.device.type == "cuda"
         self.amp_dtype = torch.float16 if self.use_fp16 else torch.float32
 
+        ckpt_state: dict[str, torch.Tensor] | None = None
+        if policy_ckpt and Path(policy_ckpt).is_file():
+            blob = torch.load(policy_ckpt, map_location=self.device, weights_only=True)
+            if isinstance(blob, dict) and isinstance(blob.get("config"), dict):
+                pol_cfg = blob["config"]
+            ckpt_state = blob["model"] if isinstance(blob, dict) and "model" in blob else blob
+
         bb_cfg = pol_cfg["backbone"]
         vs_cfg = pol_cfg["vector_space"]
         dp_cfg = pol_cfg["decision_policy"]
@@ -56,6 +63,7 @@ class AutonomousDrivingEngine:
             out_dim=bb_cfg["out_dim"],
             pretrained=False,
             freeze_backbone=True,
+            fpn_stride=int(bb_cfg.get("fpn_stride", 16)),
         ).to(self.device).eval()
 
         self.vector_space = VectorSpaceEncoder(
@@ -68,6 +76,9 @@ class AutonomousDrivingEngine:
             bev_grid_size=vs_cfg.get("bev_grid_size", 128),
             bev_out_size=vs_cfg.get("bev_out_size", 256),
             voxel_z_bins=vs_cfg.get("voxel_z_bins", 8),
+            in_feat_dim=vs_cfg.get("in_feat_dim", bb_cfg["out_dim"]),
+            lift_channels=int(vs_cfg.get("lift_channels", 64)),
+            use_depth_lifting=bool(vs_cfg.get("use_depth_lifting", False)),
         ).to(self.device).eval()
 
         self.policy = DecisionPolicy(
@@ -81,10 +92,8 @@ class AutonomousDrivingEngine:
             flow_steps=dp_cfg.get("flow_steps", 4),
         ).to(self.device).eval()
 
-        if policy_ckpt and Path(policy_ckpt).is_file():
-            blob = torch.load(policy_ckpt, map_location=self.device, weights_only=True)
-            state = blob["model"] if "model" in blob else blob
-            self._load_prefixed(state)
+        if ckpt_state is not None:
+            self._load_prefixed(ckpt_state)
 
         self.pid = PurePursuitPID(**pid_cfg)
         self.safety_shield = SafetyShield()

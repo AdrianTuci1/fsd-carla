@@ -20,7 +20,10 @@ from models.geometry import (
 
 
 class SimpleBEVProjector(nn.Module):
-    """Exact geometric 3D voxel -> 2D multi-camera bilinear projection (SimpleBEV lifting)."""
+    """Exact geometric 3D voxel -> 2D multi-camera bilinear projection with optional BEVDepth lifting."""
+
+    DEPTH_MIN_M = 1.0
+    DEPTH_MAX_M = 52.0
 
     def __init__(
         self,
@@ -31,10 +34,16 @@ class SimpleBEVProjector(nn.Module):
         x_range: tuple[float, float] = BEV_X_RANGE,
         y_range: tuple[float, float] = BEV_Y_RANGE,
         calibs: list[CameraCalibration] | None = None,
+        lift_channels: int = 64,
+        depth_bins: int = 32,
+        use_depth_lifting: bool = False,
     ) -> None:
         super().__init__()
         self.grid_size = grid_size
         self.nz = len(z_levels)
+        self.depth_bins = depth_bins
+        self.use_depth_lifting = use_depth_lifting
+        self._last_depth_logits: torch.Tensor | None = None
         if calibs is None:
             calibs, _ = load_sensor_rig("configs/sensors.yaml", preset="bench2drive_6cam")
 
@@ -47,6 +56,9 @@ class SimpleBEVProjector(nn.Module):
 
         grids = []
         valids = []
+        dbins = []
+        log_min = float(torch.log(torch.tensor(self.DEPTH_MIN_M)))
+        log_max = float(torch.log(torch.tensor(self.DEPTH_MAX_M)))
         for calib in calibs:
             T = torch.from_numpy(calib.T_cam_from_ego).float()  # [4, 4]
             K = torch.from_numpy(calib.K).float()               # [3, 3]
@@ -62,19 +74,33 @@ class SimpleBEVProjector(nn.Module):
             gx_norm = 2.0 * u / w_px - 1.0
             gy_norm = 2.0 * v / h_px - 1.0
             grid_uv = torch.stack([gx_norm.clamp(-2.0, 2.0), gy_norm.clamp(-2.0, 2.0)], dim=-1)
+            d_clamped = depth.clamp(self.DEPTH_MIN_M, self.DEPTH_MAX_M - 1e-4)
+            d_bin = ((torch.log(d_clamped) - log_min) / max(1e-6, log_max - log_min) * depth_bins).long().clamp(0, depth_bins - 1)
             grids.append(grid_uv)
             valids.append(valid.float())
+            dbins.append(d_bin)
 
-        self.register_buffer("proj_grid", torch.stack(grids, dim=0), persistent=False)    # [N_cam, Z, G, G, 2]
-        self.register_buffer("proj_valid", torch.stack(valids, dim=0), persistent=False)  # [N_cam, Z, G, G]
+        self.register_buffer("proj_grid", torch.stack(grids, dim=0), persistent=False)        # [N_cam, Z, G, G, 2]
+        self.register_buffer("proj_valid", torch.stack(valids, dim=0), persistent=False)      # [N_cam, Z, G, G]
+        self.register_buffer("proj_depth_bin", torch.stack(dbins, dim=0), persistent=False)   # [N_cam, Z, G, G]
 
-        # Compress camera channels before 3D grid_sample -> 24x lower VRAM & faster L4 streaming FPS
-        self.lift_channels = min(64, in_channels)
+        # Compress camera channels before 3D grid_sample -> low VRAM even at 72x128 stride-4
+        self.lift_channels = min(lift_channels, in_channels)
         self.pre_proj = (
             nn.Conv2d(in_channels, self.lift_channels, kernel_size=1, bias=False)
-            if in_channels > self.lift_channels
+            if in_channels != self.lift_channels
             else nn.Identity()
         )
+        if use_depth_lifting:
+            self.depth_head = nn.Sequential(
+                nn.Conv2d(self.lift_channels, self.lift_channels, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(8, self.lift_channels),
+                nn.GELU(),
+                nn.Conv2d(self.lift_channels, depth_bins, kernel_size=1),
+            )
+        else:
+            self.depth_head = None
+
         self.collapse_z = nn.Sequential(
             nn.Conv2d(self.lift_channels * self.nz, bev_channels, kernel_size=1, bias=False),
             nn.GroupNorm(8, bev_channels),
@@ -86,6 +112,14 @@ class SimpleBEVProjector(nn.Module):
         b, n_cam, c, hf, wf = cam_feats.shape
         g = self.grid_size
         feats_low = self.pre_proj(cam_feats.reshape(b * n_cam, c, hf, wf)).reshape(b, n_cam, self.lift_channels, hf, wf)
+
+        depth_probs = None
+        if self.depth_head is not None:
+            d_logits = self.depth_head(feats_low.reshape(b * n_cam, self.lift_channels, hf, wf))
+            self._last_depth_logits = d_logits.reshape(b, n_cam, self.depth_bins, hf, wf)
+            depth_probs = torch.softmax(self._last_depth_logits.float(), dim=2).to(dtype=cam_feats.dtype)
+        else:
+            self._last_depth_logits = None
 
         weighted = torch.zeros(
             b, self.lift_channels, self.nz, g, g, device=cam_feats.device, dtype=cam_feats.dtype
@@ -102,6 +136,13 @@ class SimpleBEVProjector(nn.Module):
                 feats_low[:, ci], g_ci, mode="bilinear", padding_mode="zeros", align_corners=True
             ).reshape(b, self.lift_channels, self.nz, g, g)
             v_ci = self.proj_valid[ci].view(1, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
+            if depth_probs is not None:
+                d_s = F.grid_sample(
+                    depth_probs[:, ci], g_ci, mode="bilinear", padding_mode="zeros", align_corners=True
+                ).reshape(b, self.depth_bins, self.nz, g, g)
+                idx = self.proj_depth_bin[ci].view(1, 1, self.nz, g, g).expand(b, 1, -1, -1, -1)
+                w_d = torch.gather(d_s, 1, idx).clamp(0.0, 1.0)
+                v_ci = v_ci * (0.25 + 1.5 * w_d)
             weighted = weighted + s_ci * v_ci
 
         denom = self.proj_valid[:n_cam].sum(dim=0).clamp(min=1.0).view(1, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
@@ -179,10 +220,15 @@ class BEVResUNet(nn.Module):
 
 
 class TrafficLightHazardHead(nn.Module):
-    """Fuses High-Res (1024x576) Front-Cam CNN + Vector Space for Traffic Lights, Signs & Hazards."""
+    """Fuses High-Res (1024x576) Front-Cam 2D Heatmaps + Vector Space for Traffic Lights, Signs & Hazards."""
 
-    def __init__(self, d_model: int = 256, n_heads: int = 8) -> None:
+    def __init__(self, d_model: int = 256, n_heads: int = 8, in_feat_dim: int | None = None) -> None:
         super().__init__()
+        self.d_model = d_model
+        feat_in = in_feat_dim or d_model
+        self.front_feat_proj = (
+            nn.Conv2d(feat_in, d_model, kernel_size=1, bias=False) if feat_in != d_model else nn.Identity()
+        )
         # High-resolution CNN operating directly on upper 62% of 1024x576 front camera RGB
         self.front_tl_cnn = nn.Sequential(
             nn.Conv2d(3, 32, kernel_size=5, stride=2, padding=2, bias=False),
@@ -198,6 +244,15 @@ class TrafficLightHazardHead(nn.Module):
             nn.GroupNorm(8, d_model),
             nn.GELU(),
         )
+        # Explicit 2D spatial heatmaps on high-res front camera for [GREEN, YELLOW, RED] bulbs & pedestrians
+        self.tl_2d_head = nn.Conv2d(d_model, 3, kernel_size=1)
+        self.ped_2d_head = nn.Conv2d(d_model, 1, kernel_size=1)
+        nn.init.constant_(self.tl_2d_head.bias, -3.0)
+        nn.init.constant_(self.ped_2d_head.bias, -3.0)
+        self.tl_hm_fuse = nn.Linear(3, 4)
+        nn.init.zeros_(self.tl_hm_fuse.weight)
+        nn.init.zeros_(self.tl_hm_fuse.bias)
+
         # 3 learned perception tokens: [0]=TL, [1]=Traffic Sign, [2]=Hazard
         self.sem_queries = nn.Parameter(torch.randn(1, 3, d_model) * 0.02)
         self.norm_q = nn.LayerNorm(d_model)
@@ -242,17 +297,26 @@ class TrafficLightHazardHead(nn.Module):
         b = vs_tokens.shape[0]
         kv_list = [vs_tokens]
         if front_cam_feats is not None:
-            kv_list.append(front_cam_feats.flatten(2).transpose(1, 2))
+            f_front = self.front_feat_proj(front_cam_feats)
+            if f_front.shape[-2] > 18 or f_front.shape[-1] > 32:
+                f_front = F.adaptive_avg_pool2d(f_front, (12, 20))
+            kv_list.append(f_front.flatten(2).transpose(1, 2))
 
         if front_rgb is not None:
             # Upper 62% of front camera where traffic lights & roadside signs live
             h_crop = max(32, int(front_rgb.shape[-2] * 0.62))
             tl_map = self.front_tl_cnn(front_rgb[:, :, :h_crop, :])
+            tl_2d_logits = self.tl_2d_head(tl_map)
+            ped_2d_logits = self.ped_2d_head(tl_map)
             tl_pooled = tl_map.amax(dim=(-2, -1)) * 0.65 + tl_map.mean(dim=(-2, -1)) * 0.35
             tl_grid = F.adaptive_max_pool2d(tl_map, (6, 16)) * 0.6 + F.adaptive_avg_pool2d(tl_map, (6, 16)) * 0.4
             kv_list.append(tl_grid.flatten(2).transpose(1, 2))
+            tl_hm_peak = tl_2d_logits.amax(dim=(-2, -1))
         else:
             tl_pooled = torch.zeros(b, vs_tokens.shape[-1], device=vs_tokens.device, dtype=vs_tokens.dtype)
+            tl_2d_logits = torch.zeros(b, 3, 8, 16, device=vs_tokens.device, dtype=vs_tokens.dtype)
+            ped_2d_logits = torch.zeros(b, 1, 8, 16, device=vs_tokens.device, dtype=vs_tokens.dtype)
+            tl_hm_peak = torch.zeros(b, 3, device=vs_tokens.device, dtype=vs_tokens.dtype)
 
         kv = torch.cat(kv_list, dim=1)
         q = self.norm_q(self.sem_queries.expand(b, -1, -1))
@@ -263,12 +327,14 @@ class TrafficLightHazardHead(nn.Module):
         sign_feat = torch.cat([sem_tokens[:, 1], tl_pooled], dim=-1)
         haz_tok = sem_tokens[:, 2]
         return {
-            "tl_logits": self.tl_head(tl_feat),
+            "tl_logits": self.tl_head(tl_feat) + self.tl_hm_fuse(tl_hm_peak),
             "tl_dist": F.softplus(self.tl_dist_head(tl_feat)),
             "sign_logits": self.sign_head(sign_feat),
             "sign_dist": F.softplus(self.sign_dist_head(sign_feat)),
             "hazard_logits": self.hazard_head(haz_tok),
             "semantic_tokens": sem_tokens,
+            "tl_2d_logits": tl_2d_logits,
+            "ped_2d_logits": ped_2d_logits,
         }
 
 
@@ -435,6 +501,8 @@ class VectorSpaceEncoder(nn.Module):
         bev_out_size: int = BEV_OUT_SIZE,
         voxel_z_bins: int = VOXEL_Z_BINS,
         in_feat_dim: int | None = None,
+        lift_channels: int = 64,
+        use_depth_lifting: bool = False,
     ) -> None:
         super().__init__()
         self.num_queries = num_queries
@@ -473,6 +541,8 @@ class VectorSpaceEncoder(nn.Module):
             z_levels=z_levels,
             x_range=x_range,
             y_range=y_range,
+            lift_channels=lift_channels,
+            use_depth_lifting=use_depth_lifting,
         )
         self.bev_fusion = BEVTemporalFusion(
             bev_channels=self.bev_channels,
@@ -491,7 +561,7 @@ class VectorSpaceEncoder(nn.Module):
         )
         self.token_proj = nn.Linear(self.bev_channels, d_model)
         self.token_pos = nn.Parameter(torch.randn(1, num_queries, d_model) * 0.02)
-        self.tl_hazard_head = TrafficLightHazardHead(d_model=d_model, n_heads=n_heads)
+        self.tl_hazard_head = TrafficLightHazardHead(d_model=d_model, n_heads=n_heads, in_feat_dim=feat_dim)
 
         self._last_bev_sem: torch.Tensor | None = None
         self._last_bev_vel: torch.Tensor | None = None
@@ -615,12 +685,15 @@ class VectorSpaceEncoder(nn.Module):
             vox_occ = torch.zeros(b, self.voxel_z_bins, self.grid_size, self.grid_size, device=vs_tokens.device, dtype=vs_tokens.dtype)
 
         tl_haz = self.tl_hazard_head(vs_tokens, front_cam_feats=front_cam_feats, front_rgb=front_rgb)
-        return {
+        out = {
             "bev_semantic_logits": bev_sem,
             "bev_velocity": bev_vel,
             "voxel_occ_logits": vox_occ,
             **tl_haz,
         }
+        if self.projector._last_depth_logits is not None:
+            out["depth_logits"] = self.projector._last_depth_logits
+        return out
 
     def compute_perception_loss(
         self,
@@ -637,6 +710,9 @@ class VectorSpaceEncoder(nn.Module):
             "sign_ce": 1.2,
             "sign_dist": 0.20,
             "hazard_bce": 1.0,
+            "depth_ce": 0.6,
+            "tl_2d_hm": 1.5,
+            "ped_2d_hm": 1.0,
         }
         sem_logits = perc_out["bev_semantic_logits"]
         device = sem_logits.device
@@ -650,13 +726,11 @@ class VectorSpaceEncoder(nn.Module):
         if gt_sem.shape[-2:] != sem_logits.shape[-2:]:
             gt_sem = F.interpolate(gt_sem, size=sem_logits.shape[-2:], mode="nearest")
 
-        pos_w = torch.tensor(
-            [5.0, 42.0, 14.0, 1.5, 18.0, 12.0, 14.0, 20.0],
-            device=device,
-            dtype=gt_sem.dtype,
-        )[: sem_logits.shape[1]]
+        custom_pos_w = w.get("sem_pos_weights") if isinstance(w, dict) else None
+        pos_vals = custom_pos_w if custom_pos_w is not None else [5.0, 14.0, 12.0, 1.5, 16.0, 10.0, 10.0, 14.0]
+        pos_w = torch.tensor(pos_vals, device=device, dtype=gt_sem.dtype)[: sem_logits.shape[1]]
         dice_w = torch.tensor(
-            [1.0, 2.2, 1.2, 1.0, 1.2, 1.3, 1.4, 1.6],
+            [1.0, 1.5, 1.1, 1.0, 1.2, 1.2, 1.2, 1.4],
             device=device,
             dtype=gt_sem.dtype,
         )[: sem_logits.shape[1]]
@@ -708,6 +782,40 @@ class VectorSpaceEncoder(nn.Module):
         haz_pos_w = torch.tensor([3.0, 5.0], device=device, dtype=perc_out["hazard_logits"].dtype)
         haz_loss = F.binary_cross_entropy_with_logits(perc_out["hazard_logits"], gt_haz, pos_weight=haz_pos_w)
 
+        depth_loss = torch.zeros((), device=device, dtype=sem_logits.dtype)
+        if "depth_logits" in perc_out and "depth_6cam_low" in batch:
+            d_log = perc_out["depth_logits"]  # [B, N_cam, D_bins, Hf, Wf]
+            gt_d = batch["depth_6cam_low"].to(device=device, dtype=torch.float32)  # [B, N_cam, Hd, Wd]
+            bd, nd, dbins, h_d, w_d = d_log.shape
+            if gt_d.shape[-2:] != (h_d, w_d):
+                gt_d = F.interpolate(gt_d.reshape(bd * nd, 1, *gt_d.shape[-2:]), size=(h_d, w_d), mode="nearest").reshape(bd, nd, h_d, w_d)
+            d_min = self.projector.DEPTH_MIN_M
+            d_max = self.projector.DEPTH_MAX_M
+            valid_d = (gt_d > 0.5) & (gt_d < 55.0)
+            l_min = float(torch.log(torch.tensor(d_min)))
+            l_max = float(torch.log(torch.tensor(d_max)))
+            d_bins_gt = ((torch.log(gt_d.clamp(d_min, d_max - 1e-4)) - l_min) / max(1e-6, l_max - l_min) * dbins).long().clamp(0, dbins - 1)
+            ce_raw = F.cross_entropy(d_log.permute(0, 1, 3, 4, 2).reshape(-1, dbins), d_bins_gt.reshape(-1), reduction="none")
+            depth_loss = (ce_raw * valid_d.reshape(-1).float()).sum() / (valid_d.sum().float() + 1e-5)
+
+        tl_2d_loss = torch.zeros((), device=device, dtype=sem_logits.dtype)
+        if "tl_2d_logits" in perc_out and "tl_2d_hm" in batch:
+            tl_2d_l = perc_out["tl_2d_logits"]
+            gt_tl_2d = batch["tl_2d_hm"].to(device=device, dtype=tl_2d_l.dtype)
+            if gt_tl_2d.shape[-2:] != tl_2d_l.shape[-2:]:
+                gt_tl_2d = F.interpolate(gt_tl_2d, size=tl_2d_l.shape[-2:], mode="bilinear", align_corners=False)
+            pos_w_2d = torch.full((tl_2d_l.shape[1],), 18.0, device=device, dtype=tl_2d_l.dtype)
+            tl_2d_loss = _bev_focal_plus_dice_loss(tl_2d_l, gt_tl_2d, pos_w_2d)
+
+        ped_2d_loss = torch.zeros((), device=device, dtype=sem_logits.dtype)
+        if "ped_2d_logits" in perc_out and "ped_2d_hm" in batch:
+            ped_2d_l = perc_out["ped_2d_logits"]
+            gt_ped_2d = batch["ped_2d_hm"].to(device=device, dtype=ped_2d_l.dtype)
+            if gt_ped_2d.shape[-2:] != ped_2d_l.shape[-2:]:
+                gt_ped_2d = F.interpolate(gt_ped_2d, size=ped_2d_l.shape[-2:], mode="bilinear", align_corners=False)
+            pos_w_p2d = torch.full((1,), 14.0, device=device, dtype=ped_2d_l.dtype)
+            ped_2d_loss = _bev_focal_plus_dice_loss(ped_2d_l, gt_ped_2d, pos_w_p2d)
+
         total = (
             w.get("bev_occ", 2.0) * occ_loss
             + w.get("bev_vel", 0.5) * vel_loss
@@ -717,6 +825,9 @@ class VectorSpaceEncoder(nn.Module):
             + w.get("sign_ce", 1.2) * sign_loss
             + w.get("sign_dist", 0.20) * sign_dist_loss
             + w.get("hazard_bce", 1.0) * haz_loss
+            + w.get("depth_ce", 0.6) * depth_loss
+            + w.get("tl_2d_hm", 1.5) * tl_2d_loss
+            + w.get("ped_2d_hm", 1.0) * ped_2d_loss
         )
         metrics = {
             "loss_perc": total.detach(),
@@ -726,5 +837,7 @@ class VectorSpaceEncoder(nn.Module):
             "loss_tl": tl_loss.detach(),
             "loss_sign": sign_loss.detach(),
             "loss_haz": haz_loss.detach(),
+            "loss_depth": depth_loss.detach(),
+            "loss_tl_2d": tl_2d_loss.detach(),
         }
         return total, metrics

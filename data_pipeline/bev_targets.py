@@ -59,6 +59,7 @@ def rasterize_bev_targets(
     z_range: tuple[float, float] = BEV_Z_RANGE,
     map_bev: dict | None = None,
     sem_channels: int = BEV_SEM_CHANNELS,
+    gaussian_ped: bool = False,
 ) -> dict[str, np.ndarray]:
     """Rasterize 256x256 8-ch BEV semantics, 128x128 velocity, and 128x128x8 3D voxel occupancy.
 
@@ -184,7 +185,18 @@ def rasterize_bev_targets(
             cv2.fillConvexPoly(canvas_sem, px_sem, color=1)
             cv2.fillConvexPoly(canvas_vox, px_vox, color=1)
 
-        sem[ch, canvas_sem > 0] = 1.0
+        if ag.category == "pedestrian" and gaussian_ped:
+            cs, rs = ego_xy_to_bev_px(ag.x, ag.y, sem_size, x_range, y_range)
+            sig = max(1.8, 2.5 * sem_size / 256.0)
+            rad = int(math.ceil(3.0 * sig))
+            x0, x1 = max(0, int(round(cs)) - rad), min(sem_size, int(round(cs)) + rad + 1)
+            y0, y1 = max(0, int(round(rs)) - rad), min(sem_size, int(round(rs)) + rad + 1)
+            if x1 > x0 and y1 > y0:
+                yy, xx = np.mgrid[y0:y1, x0:x1]
+                g_patch = np.exp(-((xx - cs) ** 2 + (yy - rs) ** 2) / (2.0 * sig * sig)).astype(np.float32)
+                sem[1, y0:y1, x0:x1] = np.maximum(sem[1, y0:y1, x0:x1], g_patch)
+        else:
+            sem[ch, canvas_sem > 0] = 1.0
         vox_bool = canvas_vox > 0
         if ag.category in ("vehicle", "pedestrian"):
             vel[0, vox_bool] = float(ag.vx)
@@ -227,3 +239,42 @@ def rasterize_nav_map(
         )
         cv2.polylines(nav, [px_pts], isClosed=False, color=1, thickness=thick)
     return nav.astype(np.float32)[None, :, :]
+
+
+def rasterize_2d_front_heatmaps(
+    tl_2d_pts: Sequence[Sequence[float]] | None,
+    ped_2d_pts: Sequence[Sequence[float]] | None,
+    hm_hw: tuple[int, int] = (24, 64),
+    sigma_px: float = 2.2,
+) -> dict[str, np.ndarray]:
+    """Rasterize Gaussian 2D heatmaps on upper 62% crop of FRONT camera for TL & pedestrians.
+
+    tl_2d_pts: entries (u_norm in [0,1], v_full_norm in [0,1], state in {1=GRN,2=YEL,3=RED})
+    ped_2d_pts: entries (u_norm in [0,1], v_full_norm in [0,1])
+    """
+    h, w = int(hm_hw[0]), int(hm_hw[1])
+    tl_hm = np.zeros((3, h, w), dtype=np.float32)
+    ped_hm = np.zeros((1, h, w), dtype=np.float32)
+    rad = int(math.ceil(3.0 * sigma_px))
+
+    def _splat(canvas: np.ndarray, cx: float, cy: float) -> None:
+        if not (-1.0 <= cx <= w and -1.0 <= cy <= h):
+            return
+        x0, x1 = max(0, int(round(cx)) - rad), min(w, int(round(cx)) + rad + 1)
+        y0, y1 = max(0, int(round(cy)) - rad), min(h, int(round(cy)) + rad + 1)
+        if x1 > x0 and y1 > y0:
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            g = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2.0 * sigma_px * sigma_px)).astype(np.float32)
+            canvas[y0:y1, x0:x1] = np.maximum(canvas[y0:y1, x0:x1], g)
+
+    for pt in tl_2d_pts or ():
+        u_n, v_n, st = float(pt[0]), float(pt[1]), int(pt[2])
+        if st in (1, 2, 3) and 0.0 <= v_n <= 0.62:
+            _splat(tl_hm[st - 1], u_n * (w - 1), (v_n / 0.62) * (h - 1))
+
+    for pt in ped_2d_pts or ():
+        u_n, v_n = float(pt[0]), float(pt[1])
+        if 0.0 <= v_n <= 0.62:
+            _splat(ped_hm[0], u_n * (w - 1), (v_n / 0.62) * (h - 1))
+
+    return {"tl_2d_hm": tl_hm, "ped_2d_hm": ped_hm}

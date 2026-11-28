@@ -17,7 +17,7 @@ import numpy as np
 import yaml
 
 from data_pipeline.schema import AgentBox3D, FrameSample
-from models.geometry import CameraCalibration, carla_to_ego_rh, load_sensor_rig
+from models.geometry import CameraCalibration, carla_to_ego_rh, load_sensor_rig, project_points_ego_to_image
 
 _SIGN_LABEL_TO_INT = {
     "NONE": 0,
@@ -376,6 +376,7 @@ class CarlaClosedLoopEnv:
         front_hr_hw: tuple[int, int] = (576, 1024),
         image_hw: tuple[int, int] = (288, 512),
         client_timeout_s: float = 120.0,
+        enable_depth: bool = False,
     ) -> None:
         import carla  # type: ignore
 
@@ -387,6 +388,7 @@ class CarlaClosedLoopEnv:
         self.fixed_delta_s = float(fixed_delta_s)
         self.front_hr_hw = front_hr_hw
         self.image_hw = image_hw
+        self.enable_depth = bool(enable_depth)
         self.calibs, _ = load_sensor_rig(sensors_yaml, preset="bench2drive_6cam")
 
         with open(sensors_yaml, "r", encoding="utf-8") as fp:
@@ -419,6 +421,7 @@ class CarlaClosedLoopEnv:
         self._extra_obstacles: list = []
         self._walker_controllers: list = []
         self._cam_queues: list[queue.Queue] = []
+        self._depth_queues: list[queue.Queue] = []
         self._col_queue: queue.Queue = queue.Queue()
         self._lane_queue: queue.Queue = queue.Queue()
 
@@ -582,6 +585,7 @@ class CarlaClosedLoopEnv:
         self._extra_obstacles.clear()
         self._ego = None
         self._cam_queues.clear()
+        self._depth_queues.clear()
         while not self._col_queue.empty():
             self._col_queue.get_nowait()
         while not self._lane_queue.empty():
@@ -635,6 +639,18 @@ class CarlaClosedLoopEnv:
             cam.listen(q.put)
             self._cam_queues.append(q)
             self._sensors.append(cam)
+
+            if self.enable_depth:
+                dbp = bp_lib.find("sensor.camera.depth")
+                dbp.set_attribute("image_size_x", "128")
+                dbp.set_attribute("image_size_y", "72")
+                dbp.set_attribute("fov", str(float(spec["fov_deg"])))
+                dbp.set_attribute("sensor_tick", str(self.fixed_delta_s))
+                dcam = self.world.spawn_actor(dbp, tf, attach_to=self._ego)
+                dq: queue.Queue = queue.Queue()
+                dcam.listen(dq.put)
+                self._depth_queues.append(dq)
+                self._sensors.append(dcam)
 
         col_bp = bp_lib.find("sensor.other.collision")
         col_sensor = self.world.spawn_actor(col_bp, self.carla.Transform(), attach_to=self._ego)
@@ -775,9 +791,29 @@ class CarlaClosedLoopEnv:
             self.world.tick()
         frame_id = self.world.get_snapshot().frame
         rgb_6cam, front_hr = self._read_synced_cameras(frame_id)
-        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=0.0)
+        depth_low = self._read_synced_depths(frame_id)
+        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=0.0, depth_6cam_low=depth_low)
         info = {"metrics": metrics, "route_length_m": float(self._cum_dist[-1])}
         return sample, info
+
+    def _read_synced_depths(self, target_frame: int) -> np.ndarray | None:
+        """Drain optional 6-cam depth queues at 72x128 and decode metric meters [6, 72, 128]."""
+        if not self.enable_depth or not self._depth_queues:
+            return None
+        depths = []
+        for dq in self._depth_queues:
+            raw = None
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                item = dq.get(timeout=5.0)
+                if item.frame >= target_frame:
+                    raw = item
+                    break
+            arr = np.frombuffer(raw.raw_data, dtype=np.uint8).reshape((raw.height, raw.width, 4)).astype(np.float32)
+            # CARLA depth packing in BGRA: normalized = (R + G*256 + B*65536) / (256^3 - 1) -> meters * 1000.0
+            norm = (arr[:, :, 2] + arr[:, :, 1] * 256.0 + arr[:, :, 0] * 65536.0) / 16777215.0
+            depths.append((norm * 1000.0).astype(np.float32))
+        return np.stack(depths, axis=0)
 
     def _read_synced_cameras(self, target_frame: int) -> tuple[np.ndarray, np.ndarray]:
         """Drain camera queues matching `target_frame` and convert BGRA -> RGB + downscaled 6-cam stack."""
@@ -833,7 +869,9 @@ class CarlaClosedLoopEnv:
         y_carla_ego = -s * dx + c * dy
         return float(x_carla_ego), float(-y_carla_ego)
 
-    def _collect_agents_and_controls(self, ego_tf, speed: float) -> tuple[list[AgentBox3D], int, float, int, float, bool, bool, bool, list[float] | None]:
+    def _collect_agents_and_controls(
+        self, ego_tf, speed: float
+    ) -> tuple[list[AgentBox3D], int, float, int, float, bool, bool, bool, list[float] | None, list[list[float]], list[list[float]]]:
         ego_loc = ego_tf.location
         agents: list[AgentBox3D] = []
 
@@ -876,6 +914,7 @@ class CarlaClosedLoopEnv:
         # Traffic light state + automated red-light infraction check
         wp = self.map.get_waypoint(ego_loc, project_to_road=True)
         in_junction = bool(getattr(wp, "is_junction", False)) if wp is not None else False
+        active_tl = None
         tl_state, tl_dist = 0, -1.0
         tl_ego_xy: list[float] | None = None
         red_violation = False
@@ -885,6 +924,7 @@ class CarlaClosedLoopEnv:
         elif self._ego.is_at_traffic_light():
             tl = self._ego.get_traffic_light()
             if tl is not None:
+                active_tl = tl
                 c_state = tl.get_state()
                 tl_map = {
                     self.carla.TrafficLightState.Red: 3,
@@ -931,6 +971,7 @@ class CarlaClosedLoopEnv:
             if tl_cands:
                 tl_cands.sort(key=lambda t: t.get_transform().location.distance(ego_loc))
                 tl = tl_cands[0]
+                active_tl = tl
                 tl_map = {
                     self.carla.TrafficLightState.Red: 3,
                     self.carla.TrafficLightState.Yellow: 2,
@@ -985,17 +1026,47 @@ class CarlaClosedLoopEnv:
                     sign_state = 4
                     sign_dist = float(lm.distance)
 
-        return agents, tl_state, tl_dist, sign_state, sign_dist, red_violation, stop_violation, in_junction, tl_ego_xy
+        # 2D image-plane projections for Traffic Light bulbs & Pedestrians in FRONT camera (normalized [0,1])
+        front_calib = self.calibs[0]
+        tl_2d_pts: list[list[float]] = []
+        ped_2d_pts: list[list[float]] = []
+        for ag in agents:
+            if ag.category == "pedestrian" and 2.0 <= ag.x <= 42.0:
+                uv, dep, val = project_points_ego_to_image(np.array([[ag.x, ag.y, ag.z + 0.3]], dtype=np.float32), front_calib)
+                if bool(val[0]):
+                    ped_2d_pts.append([float(uv[0, 0] / front_calib.width), float(uv[0, 1] / front_calib.height)])
+
+        if tl_state in (1, 2, 3) and active_tl is not None:
+            cand_pts_ego = []
+            try:
+                for lb in active_tl.get_light_boxes():
+                    bx, by = self._world_to_ego_xy(lb.location.x, lb.location.y, ego_tf)
+                    bz = float(lb.location.z - ego_tf.location.z)
+                    cand_pts_ego.append([bx, by, bz])
+            except Exception:
+                pass
+            if not cand_pts_ego:
+                tl_loc3 = active_tl.get_transform().location
+                tx3, ty3 = self._world_to_ego_xy(tl_loc3.x, tl_loc3.y, ego_tf)
+                cand_pts_ego.append([tx3, ty3, 3.6])
+            pts_arr = np.asarray(cand_pts_ego, dtype=np.float32)
+            uvs, deps, vals = project_points_ego_to_image(pts_arr, front_calib)
+            for ui in range(len(uvs)):
+                if bool(vals[ui]) and float(deps[ui]) > 2.5:
+                    tl_2d_pts.append([float(uvs[ui, 0] / front_calib.width), float(uvs[ui, 1] / front_calib.height), float(tl_state)])
+
+        return agents, tl_state, tl_dist, sign_state, sign_dist, red_violation, stop_violation, in_junction, tl_ego_xy, tl_2d_pts, ped_2d_pts
 
     def _build_frame_and_metrics(
         self,
         rgb_6cam: np.ndarray,
         front_hr: np.ndarray,
         steer_delta: float,
+        depth_6cam_low: np.ndarray | None = None,
     ) -> tuple[FrameSample, StepMetrics]:
         ego_tf = self._ego.get_transform()
         T_world_from_ego, speed, _ = self._ego_pose_and_vel()
-        agents, tl_state, tl_dist, sign_state, sign_dist, red_viol, stop_viol, in_junction, tl_ego_xy = (
+        agents, tl_state, tl_dist, sign_state, sign_dist, red_viol, stop_viol, in_junction, tl_ego_xy, tl_2d_pts, ped_2d_pts = (
             self._collect_agents_and_controls(ego_tf, speed)
         )
         map_bev = self._extract_local_map_bev(ego_tf, tl_ego_xy=tl_ego_xy)
@@ -1124,7 +1195,14 @@ class CarlaClosedLoopEnv:
             hazard_obstacle=haz_obs,
             hazard_pedestrian=haz_ped,
             nav_command=4,
-            metadata={"front_rgb_hr": front_hr, "metrics": metrics, "map_bev": map_bev},
+            metadata={
+                "front_rgb_hr": front_hr,
+                "metrics": metrics,
+                "map_bev": map_bev,
+                "depth_6cam_low": depth_6cam_low,
+                "tl_2d_pts": tl_2d_pts,
+                "ped_2d_pts": ped_2d_pts,
+            },
         )
         return sample, metrics
 
@@ -1147,7 +1225,8 @@ class CarlaClosedLoopEnv:
         self.world.tick()
         frame_id = self.world.get_snapshot().frame
         rgb_6cam, front_hr = self._read_synced_cameras(frame_id)
-        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=steer_delta)
+        depth_low = self._read_synced_depths(frame_id)
+        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=steer_delta, depth_6cam_low=depth_low)
         reward = compute_closed_loop_reward(metrics)
         info = {"metrics": metrics, "route_length_m": float(self._cum_dist[-1])}
         return sample, reward, bool(metrics.terminated), info

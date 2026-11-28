@@ -162,6 +162,36 @@ def _draw_front_trajectory_overlay(
     return out
 
 
+class BEVVisualSmoother:
+    """Temporal EMA smoother removing frame-to-frame flicker & speckle jitter in BEV maps."""
+
+    def __init__(self, alpha: float = 0.65) -> None:
+        self.alpha = float(alpha)
+        self._sem: np.ndarray | None = None
+        self._vox: np.ndarray | None = None
+
+    def reset(self) -> None:
+        self._sem = None
+        self._vox = None
+
+    def smooth(
+        self, sem_probs: np.ndarray, vox_probs: np.ndarray | None = None
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        if self._sem is None or self._sem.shape != sem_probs.shape:
+            self._sem = sem_probs.astype(np.float32).copy()
+        else:
+            self._sem = self.alpha * sem_probs.astype(np.float32) + (1.0 - self.alpha) * self._sem
+
+        out_vox = vox_probs
+        if vox_probs is not None:
+            if self._vox is None or self._vox.shape != vox_probs.shape:
+                self._vox = vox_probs.astype(np.float32).copy()
+            else:
+                self._vox = self.alpha * vox_probs.astype(np.float32) + (1.0 - self.alpha) * self._vox
+            out_vox = self._vox
+        return self._sem.copy(), (out_vox.copy() if out_vox is not None else None)
+
+
 def _draw_bev_panel(
     panel_w: int,
     panel_h: int,
@@ -196,74 +226,115 @@ def _draw_bev_panel(
     for r_m in (10, 20, 30, 40):
         cv2.circle(canvas, (ego_cx, ego_ry), int(round(r_m * px_per_m)), (32, 36, 46), 1, lineType=cv2.LINE_AA)
 
-    # Smooth upsampled BEV masks from 256x256 -> (panel_h, panel_w)
-    c_sem = pred_sem_probs.shape[0]
+    # Smooth upsampled BEV masks from 256x256 -> (panel_h, panel_w) with Gaussian pre-filter
+    c_sem, g_h, g_w = pred_sem_probs.shape
     up_sem = np.stack(
-        [cv2.resize(pred_sem_probs[c], (panel_w, panel_h), interpolation=cv2.INTER_LINEAR) for c in range(c_sem)],
+        [
+            cv2.resize(
+                cv2.GaussianBlur(pred_sem_probs[c].astype(np.float32), (3, 3), 0.7),
+                (panel_w, panel_h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            for c in range(c_sem)
+        ],
         axis=0,
     )
 
-    # 1. Predicted drivable road corridor + bright crisp road-edge contours
-    road_mask = (up_sem[3] > 0.35).astype(np.uint8)
-    road_overlay = canvas.copy()
-    road_overlay[road_mask > 0] = (34, 62, 108)
-    canvas = cv2.addWeighted(canvas, 0.45, road_overlay, 0.55, 0.0)
+    # 1. Clean Vectorized Drivable Road Corridor (morphological open/close + smoothed polygon contours)
+    road_mask = (up_sem[3] > 0.42).astype(np.uint8)
+    road_mask = cv2.morphologyEx(road_mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    road_mask = cv2.morphologyEx(road_mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
     road_contours, _ = cv2.findContours(road_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(canvas, road_contours, -1, (95, 165, 245), 2, lineType=cv2.LINE_AA)
+    clean_road = np.zeros_like(road_mask)
+    smooth_road_cnts = []
+    for rc in road_contours:
+        if cv2.contourArea(rc) >= 180.0:
+            approx = cv2.approxPolyDP(rc, 2.5, True)
+            smooth_road_cnts.append(approx)
+            cv2.fillPoly(clean_road, [approx], 1)
+    road_overlay = canvas.copy()
+    road_overlay[clean_road > 0] = (32, 60, 106)
+    canvas = cv2.addWeighted(canvas, 0.45, road_overlay, 0.55, 0.0)
+    if smooth_road_cnts:
+        cv2.drawContours(canvas, smooth_road_cnts, -1, (90, 160, 240), 2, lineType=cv2.LINE_AA)
 
-    # 1b. Crosswalks (ch7 zebra-striped), Dashed lane dividers (ch5 ridge-NMS), Solid lines (ch6 ridge-NMS)
+    # 1b. Anti-Noise Vectorized Crosswalks (ch7), Dashed White Lanes (ch5), Solid Yellow Lines (ch6)
     if c_sem >= 8:
-        cw_mask = (up_sem[7] > 0.50).astype(np.uint8)
-        if cw_mask.any():
+        sx_p = panel_w / float(max(1, g_w - 1))
+        sy_p = panel_h / float(max(1, g_h - 1))
+
+        # Crosswalks: morphological clean + rotated bounding-box zebra bars
+        cw_raw = (up_sem[7] > 0.50).astype(np.uint8)
+        cw_raw = cv2.morphologyEx(cw_raw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        cw_raw = cv2.morphologyEx(cw_raw, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        cw_cnts, _ = cv2.findContours(cw_raw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cw_clean = np.zeros_like(cw_raw)
+        for cwc in cw_cnts:
+            if cv2.contourArea(cwc) >= 160.0:
+                cv2.fillPoly(cw_clean, [cv2.approxPolyDP(cwc, 2.0, True)], 1)
+        if cw_clean.any():
             zebra = ((np.arange(panel_h)[:, None] // 7) % 2 == 0).astype(np.uint8)
-            cw_bars = (cw_mask & zebra) > 0
             cw_tint = canvas.copy()
-            cw_tint[cw_bars] = (210, 240, 255)
-            canvas = cv2.addWeighted(canvas, 0.35, cw_tint, 0.65, 0.0)
-            cw_cnts, _ = cv2.findContours(cw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(canvas, cw_cnts, -1, (190, 235, 255), 1, lineType=cv2.LINE_AA)
+            cw_tint[(cw_clean & zebra) > 0] = (205, 238, 255)
+            canvas = cv2.addWeighted(canvas, 0.40, cw_tint, 0.60, 0.0)
 
-        prob_d = up_sem[5].astype(np.float32)
-        d_lr = cv2.dilate(prob_d, np.ones((1, 7), np.float32))
-        d_ud = cv2.dilate(prob_d, np.ones((7, 1), np.float32))
-        ridge_d = ((prob_d >= 0.52) & ((prob_d >= d_lr - 1e-4) | (prob_d >= d_ud - 1e-4))).astype(np.uint8)
-        ridge_d = cv2.dilate(ridge_d, np.ones((2, 2), np.uint8), iterations=1)
-        canvas[ridge_d > 0] = (225, 235, 248)
+        # Dashed white lanes on native 256x256 -> smooth anti-aliased polylines (no pixel grid crosshatch!)
+        d_bin = (cv2.GaussianBlur(pred_sem_probs[5].astype(np.float32), (3, 3), 0.6) >= 0.48).astype(np.uint8)
+        d_bin = cv2.morphologyEx(d_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        d_cnts, _ = cv2.findContours(d_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for dc in d_cnts:
+            if cv2.arcLength(dc, False) < 12.0:
+                continue
+            eps = max(1.2, 0.015 * cv2.arcLength(dc, True))
+            approx = cv2.approxPolyDP(dc, eps, False).reshape(-1, 2)
+            pts_p = [(int(round(p[0] * sx_p)), int(round(p[1] * sy_p))) for p in approx]
+            if len(pts_p) >= 2:
+                _draw_dashed_polyline(canvas, pts_p, (215, 228, 245), thickness=2, dash_px=10, gap_px=8)
 
-        prob_s = up_sem[6].astype(np.float32)
-        s_lr = cv2.dilate(prob_s, np.ones((1, 9), np.float32))
-        s_ud = cv2.dilate(prob_s, np.ones((9, 1), np.float32))
-        ridge_s = ((prob_s >= 0.58) & ((prob_s >= s_lr - 1e-4) | (prob_s >= s_ud - 1e-4))).astype(np.uint8)
-        ridge_s = cv2.dilate(ridge_s, np.ones((2, 2), np.uint8), iterations=1)
-        canvas[ridge_s > 0] = (255, 208, 45)
+        # Solid yellow lines -> smooth anti-aliased polylines via minAreaRect spine / approxPolyDP
+        s_bin = (cv2.GaussianBlur(pred_sem_probs[6].astype(np.float32), (3, 3), 0.6) >= 0.50).astype(np.uint8)
+        s_bin = cv2.morphologyEx(s_bin, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        s_bin = cv2.morphologyEx(s_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        s_cnts, _ = cv2.findContours(s_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for sc in s_cnts:
+            if cv2.arcLength(sc, False) < 16.0:
+                continue
+            eps = max(1.5, 0.018 * cv2.arcLength(sc, False))
+            approx = cv2.approxPolyDP(sc, eps, False).reshape(-1, 2)
+            if len(approx) >= 2:
+                pts_p = np.array([[int(round(p[0] * sx_p)), int(round(p[1] * sy_p))] for p in approx], dtype=np.int32)
+                cv2.polylines(canvas, [pts_p], False, (255, 208, 45), 2, lineType=cv2.LINE_AA)
 
-    # 1c. Elevated 3D Voxel Occupancy overlay (Z > 0.5m bins 1..7)
+    # 1c. Elevated 3D Voxel Occupancy overlay (Z > 0.5m bins 1..7, noise-filtered clusters only)
     if pred_vox_probs is not None and pred_vox_probs.shape[0] >= 2:
-        elev_bins = pred_vox_probs[1:] > 0.52
-        if elev_bins.any():
-            h_idx = np.zeros(elev_bins.shape[1:], dtype=np.uint8)
-            for zi in range(elev_bins.shape[0]):
-                h_idx[elev_bins[zi]] = zi + 1
-            up_h = cv2.resize(h_idx, (panel_w, panel_h), interpolation=cv2.INTER_NEAREST)
-            vox_mask = (up_h > 0).astype(np.uint8)
+        elev_raw = (pred_vox_probs[1:].max(axis=0) > 0.55).astype(np.uint8)
+        elev_raw = cv2.morphologyEx(elev_raw, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+        n_v, v_lbls, v_stats, _ = cv2.connectedComponentsWithStats(elev_raw, connectivity=8)
+        clean_vox = np.zeros_like(elev_raw)
+        for vi in range(1, n_v):
+            if int(v_stats[vi, cv2.CC_STAT_AREA]) >= 4:
+                clean_vox[v_lbls == vi] = 1
+        if clean_vox.any():
+            up_vox = cv2.resize(clean_vox, (panel_w, panel_h), interpolation=cv2.INTER_LINEAR)
+            vox_m = (up_vox > 0.5).astype(np.uint8)
             vox_tint = canvas.copy()
-            vox_tint[up_h >= 1] = (45, 165, 195)
-            vox_tint[up_h >= 3] = (95, 145, 235)
-            vox_tint[up_h >= 5] = (175, 105, 255)
-            canvas = cv2.addWeighted(canvas, 0.78, vox_tint, 0.22, 0.0)
-            vcnts, _ = cv2.findContours(vox_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(canvas, vcnts, -1, (125, 225, 255), 1, lineType=cv2.LINE_AA)
+            vox_tint[vox_m > 0] = (75, 165, 230)
+            canvas = cv2.addWeighted(canvas, 0.80, vox_tint, 0.20, 0.0)
+            vcnts, _ = cv2.findContours(vox_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(canvas, vcnts, -1, (130, 225, 255), 1, lineType=cv2.LINE_AA)
 
-    # 2. Predicted construction (ch4), obstacles (ch2), vehicles (ch0), pedestrians (ch1)
+    # 2. Predicted construction (ch4), obstacles (ch2), vehicles (ch0), pedestrians (ch1) — cleaned & vector-smoothed
     layer_specs = [
-        (2, 0.45, (235, 145, 30), (255, 190, 90)),    # Obstacles: amber
-        (0, 0.45, (205, 45, 55), (255, 105, 110)),    # Vehicles: red
-        (1, 0.58, (215, 45, 205), (255, 130, 245)),   # Pedestrians: magenta
+        (2, 0.50, 45.0, (235, 145, 30), (255, 195, 95)),    # Obstacles: amber
+        (0, 0.50, 60.0, (205, 45, 55), (255, 110, 115)),    # Vehicles: red
+        (1, 0.52, 16.0, (215, 45, 205), (255, 135, 245)),   # Pedestrians: magenta
     ]
     if c_sem >= 5:
-        layer_specs.insert(0, (4, 0.42, (255, 115, 25), (255, 210, 120)))  # Work zone: bright orange
-    for ch, thr, fill_col, edge_col in layer_specs:
+        layer_specs.insert(0, (4, 0.48, 35.0, (255, 115, 25), (255, 210, 120)))  # Work zone: bright orange
+    for ch, thr, min_area, fill_col, edge_col in layer_specs:
         mask = (up_sem[ch] > thr).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
         if ch == 1 and mask.any():
             n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
             filtered_ped = np.zeros_like(mask)
@@ -272,15 +343,27 @@ def _draw_bev_panel(
                 bw = max(1, int(stats[li, cv2.CC_STAT_WIDTH]))
                 bh = max(1, int(stats[li, cv2.CC_STAT_HEIGHT]))
                 aspect = max(bw / bh, bh / bw)
-                if area <= 1200 and aspect <= 3.8:
+                if min_area <= area <= 1000 and aspect <= 3.5:
                     filtered_ped[lbls == li] = 1
             mask = filtered_ped
-        if mask.any():
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        smooth_cnts = []
+        clean_l = np.zeros_like(mask)
+        for cnt in cnts:
+            if cv2.contourArea(cnt) < min_area:
+                continue
+            if ch == 0:
+                rect = cv2.minAreaRect(cnt)
+                poly = np.int32(cv2.boxPoints(rect))
+            else:
+                poly = cv2.approxPolyDP(cnt, 2.0, True)
+            smooth_cnts.append(poly)
+            cv2.fillPoly(clean_l, [poly], 1)
+        if clean_l.any():
             tint = canvas.copy()
-            tint[mask > 0] = fill_col
+            tint[clean_l > 0] = fill_col
             canvas = cv2.addWeighted(canvas, 0.35, tint, 0.65, 0.0)
-            cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(canvas, cnts, -1, edge_col, 2, lineType=cv2.LINE_AA)
+            cv2.drawContours(canvas, smooth_cnts, -1, edge_col, 2, lineType=cv2.LINE_AA)
 
     # 3. Ground-truth 3D agents overlay (sharp geometric reference outlines + velocity vectors)
     for ag in gt_agents:
