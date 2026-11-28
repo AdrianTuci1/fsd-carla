@@ -586,7 +586,7 @@ def train_v4_perception(
 
             loss_sum += float(loss.item())
             n_steps += 1
-            if (s_i + 1) % 150 == 0 or (s_i + 1) == len(train_loader):
+            if (s_i + 1) % 100 == 0 or (s_i + 1) == len(train_loader):
                 print(
                     f"[V4 Ep {epoch}/{epochs} | {s_i + 1}/{len(train_loader)}] loss={loss_sum / max(1, n_steps):.4f} elapsed={time.perf_counter() - t0:.1f}s",
                     flush=True,
