@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import math
 import sys
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch.utils.data import DataLoader, Dataset, Sampler, TensorDataset
 
 from data_pipeline.bev_targets import rasterize_2d_front_heatmaps, rasterize_bev_targets, rasterize_nav_map
 from models.geometry import (
@@ -52,6 +54,9 @@ def collect_v4_dataset(
     host: str = "127.0.0.1",
     port: int = 2000,
     config_path: str | Path = "configs/train_policy_v4.yaml",
+    ep_start: int = 0,
+    ep_end: int | None = None,
+    commit_fn=None,
 ) -> dict:
     """Collect multi-town UE 5.8 episodes with 6-cam RGB, 72x128 Depth, 8-ch BEV, Voxels & 2D TL/Ped maps."""
     out_root = Path(output_dir)
@@ -71,7 +76,7 @@ def collect_v4_dataset(
         carla.WeatherParameters.SoftRainNoon,
         carla.WeatherParameters.ClearSunset,
     ]
-    rng = np.random.default_rng(4040)
+    rng = np.random.default_rng(4040 + int(ep_start))
 
     # Group episodes cleanly per town to minimize load_world switches (70 Town10HD + split Town15/Town12)
     ep_towns: list[str] = []
@@ -85,13 +90,16 @@ def collect_v4_dataset(
             cnt = rem // len(towns[1:]) + (1 if ti < rem % len(towns[1:]) else 0)
             ep_towns.extend([tw] * cnt)
 
+    start_idx = max(0, int(ep_start))
+    end_idx = len(ep_towns) if ep_end is None else min(len(ep_towns), int(ep_end))
     total_frames = 0
     total_ped_frames = 0
     total_red_frames = 0
     num_shards = 0
 
     try:
-        for ep, town in enumerate(ep_towns):
+        for ep in range(start_idx, end_idx):
+            town = ep_towns[ep]
             shard_file = out_root / f"ep_{ep:03d}.npz"
             if shard_file.is_file():
                 num_shards += 1
@@ -204,7 +212,7 @@ def collect_v4_dataset(
                     break
 
             if len(cam_jpgs) >= 12:
-                np.savez(
+                np.savez_compressed(
                     shard_file,
                     town=np.array(town),
                     cam_jpgs=np.stack(cam_jpgs, axis=0),
@@ -230,9 +238,11 @@ def collect_v4_dataset(
                 )
                 num_shards += 1
                 total_frames += len(cam_jpgs)
-            if (ep + 1) % 5 == 0 or ep + 1 == len(ep_towns):
+            if commit_fn is not None and ((ep + 1) % 10 == 0 or ep + 1 == end_idx):
+                commit_fn()
+            if (ep + 1) % 5 == 0 or ep + 1 == end_idx:
                 print(
-                    f"[V4 Collect] ep={ep + 1}/{len(ep_towns)} ({town}) frames={total_frames} ped={total_ped_frames} red={total_red_frames}",
+                    f"[V4 Collect] ep={ep + 1}/{end_idx} ({town}) frames={total_frames} ped={total_ped_frames} red={total_red_frames}",
                     flush=True,
                 )
     finally:
@@ -249,7 +259,7 @@ def collect_v4_dataset(
 
 
 class UE58V4Dataset(Dataset):
-    """T=4 temporal window dataset for V4 Stride-4 + Depth + 2D TL/Ped Heatmaps."""
+    """T=4 temporal window dataset for V4 Stride-4 + Depth + 2D TL/Ped Heatmaps with LRU shard cache."""
 
     def __init__(
         self,
@@ -257,29 +267,46 @@ class UE58V4Dataset(Dataset):
         calibs: list[CameraCalibration],
         window_size: int = 4,
         feat_hw: tuple[int, int] = (72, 128),
+        max_cache_shards: int = 8,
     ) -> None:
         self.window_size = window_size
         self.static_rays = compute_static_camera_rays(calibs, feat_hw[0], feat_hw[1])
-        self.episodes: list[dict[str, np.ndarray]] = []
+        self.shard_paths: list[Path] = []
         self.index: list[tuple[int, int]] = []
+        self.shard_to_indices: list[list[int]] = []
+        self._cache: OrderedDict[int, dict[str, np.ndarray]] = OrderedDict()
+        self.max_cache_shards = max(1, int(max_cache_shards))
 
         for sp in shard_paths:
-            blob = np.load(sp, allow_pickle=True)
-            ep_dict = {k: blob[k] for k in blob.files}
-            n = int(ep_dict["ego_speeds"].shape[0])
+            with np.load(sp, allow_pickle=True) as blob:
+                n = int(blob["ego_speeds"].shape[0])
             if n < window_size:
                 continue
-            ei = len(self.episodes)
-            self.episodes.append(ep_dict)
+            ei = len(self.shard_paths)
+            self.shard_paths.append(sp)
+            ep_idx_list: list[int] = []
             for fi in range(window_size - 1, n):
+                ep_idx_list.append(len(self.index))
                 self.index.append((ei, fi))
+            self.shard_to_indices.append(ep_idx_list)
+
+    def _get_ep(self, ei: int) -> dict[str, np.ndarray]:
+        if ei in self._cache:
+            self._cache.move_to_end(ei)
+            return self._cache[ei]
+        with np.load(self.shard_paths[ei], allow_pickle=True) as blob:
+            ep_dict = {k: blob[k] for k in blob.files}
+        self._cache[ei] = ep_dict
+        while len(self._cache) > self.max_cache_shards:
+            self._cache.popitem(last=False)
+        return ep_dict
 
     def __len__(self) -> int:
         return len(self.index)
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         ei, end_fi = self.index[idx]
-        ep = self.episodes[ei]
+        ep = self._get_ep(ei)
         start_fi = end_fi - self.window_size + 1
 
         imgs = []
@@ -387,6 +414,37 @@ def evaluate_v4_perception(model: PolicySystem, loader: DataLoader, device: torc
     return metrics
 
 
+class GroupedShardSampler(Sampler[int]):
+    """Yield frame indices grouped by small shard chunks so LRU shard cache hits >98%."""
+
+    def __init__(self, dataset: UE58V4Dataset, group_size: int = 4, shuffle: bool = True, seed: int = 42) -> None:
+        self.dataset = dataset
+        self.group_size = max(1, int(group_size))
+        self.shuffle = shuffle
+        self.seed = seed
+        self.epoch = 0
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self.epoch)
+        self.epoch += 1
+        shard_ids = np.arange(len(self.dataset.shard_to_indices))
+        if self.shuffle:
+            rng.shuffle(shard_ids)
+        order: list[int] = []
+        for start in range(0, len(shard_ids), self.group_size):
+            chunk: list[int] = []
+            for sid in shard_ids[start : start + self.group_size]:
+                chunk.extend(self.dataset.shard_to_indices[int(sid)])
+            arr = np.asarray(chunk, dtype=np.int64)
+            if self.shuffle:
+                rng.shuffle(arr)
+            order.extend(arr.tolist())
+        return iter(order)
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+
 def train_v4_perception(
     dataset_dir: str | Path,
     output_ckpt: str | Path,
@@ -414,14 +472,14 @@ def train_v4_perception(
     stride = int(bb.get("fpn_stride", 4))
     feat_hw = (288 // stride, 512 // stride) if bb["name"] == "convnext_tiny" else (20, 36)
 
-    train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw)
-    val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw)
+    train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
+    val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
 
     train_loader = DataLoader(
         train_ds,
         batch_size=int(tr["batch_size"]),
-        shuffle=True,
-        num_workers=int(tr.get("num_workers", 4)),
+        sampler=GroupedShardSampler(train_ds, group_size=4, shuffle=True),
+        num_workers=2,
         pin_memory=True,
         worker_init_fn=_worker_init_fn,
     )
@@ -791,10 +849,6 @@ def run_v4_balanced_dagger_and_ppo(
 
 
 def main() -> None:
-    import math as _m  # ensure math bound if imported as __main__
-
-    global math
-    math = _m
     parser = argparse.ArgumentParser(description="FSD-CARLA V4 RunPod Pipeline")
     parser.add_argument("--stage", choices=("all", "collect", "train_perc", "dagger_ppo", "eval_reel"), default="all")
     parser.add_argument("--dataset-dir", default="/workspace/ue58_v4_dataset")

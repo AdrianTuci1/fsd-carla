@@ -10,6 +10,7 @@ import modal
 app = modal.App("fsd-carla-ue58-closed-loop")
 
 ckpt_vol = modal.Volume.from_name("fsd-carla-checkpoints", create_if_missing=True)
+data_vol = modal.Volume.from_name("fsd-carla-data", create_if_missing=True)
 wandb_secret = modal.Secret.from_name("wandb-secret")
 
 carla_image = (
@@ -410,6 +411,153 @@ def eval30_and_highlight_reel(
             host="127.0.0.1",
             port=2000,
             output_dir=f"/checkpoints/{output_tag}",
+        )
+    ckpt_vol.commit()
+    return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["A10G", "L40S"],
+    cpu=8,
+    memory=32768,
+    volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
+    timeout=60 * 90,
+)
+def collect_v4_chunk(
+    ep_start: int,
+    ep_end: int,
+    total_episodes: int = 120,
+    steps_per_ep: int = 240,
+) -> dict:
+    """Collect a parallel multi-town UE 5.8 V4 dataset chunk (RGB + 72x128 Depth + 2D TL/Ped maps)."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaServerProcess
+    from training.train_v4_pipeline import collect_v4_dataset
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        info = collect_v4_dataset(
+            "/data/ue58_v4_dataset",
+            total_episodes=total_episodes,
+            steps_per_ep=steps_per_ep,
+            host="127.0.0.1",
+            port=2000,
+            ep_start=ep_start,
+            ep_end=ep_end,
+            commit_fn=data_vol.commit,
+        )
+    data_vol.commit()
+    return info
+
+
+@app.function(
+    image=carla_image,
+    cpu=1,
+    memory=1024,
+    timeout=60 * 120,
+)
+def collect_v4_parallel(total_episodes: int = 120, num_workers: int = 3) -> list[dict]:
+    """Fan out UE 5.8 V4 dataset collection across parallel Modal workers."""
+    step = (total_episodes + num_workers - 1) // num_workers
+    ranges = [
+        (i * step, min(total_episodes, (i + 1) * step), total_episodes, 240)
+        for i in range(num_workers)
+        if i * step < total_episodes
+    ]
+    return list(collect_v4_chunk.starmap(ranges))
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=10,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    secrets=[wandb_secret],
+    timeout=60 * 120,
+)
+def run_v4_dagger_ppo(perc_ckpt_name: str = "policy_v4_perc.pt") -> dict:
+    """Run V4 Stage 3 balanced DAgger + KL-regularized PPO inside live CARLA 1.0 (UE 5.8)."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaServerProcess
+    from training.train_v4_pipeline import run_v4_balanced_dagger_and_ppo
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = run_v4_balanced_dagger_and_ppo(
+            f"/checkpoints/policy/{perc_ckpt_name}",
+            "/checkpoints/policy/policy_v4_dagger.pt",
+            "/checkpoints/policy/policy_v4_rl.pt",
+            config_path="configs/train_policy_v4.yaml",
+        )
+    ckpt_vol.commit()
+    return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=10,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 90,
+)
+def run_v4_eval_and_reel() -> dict:
+    """Select best V4 policy on 6 validation routes, run 30-route eval, and build 2m30s action reel."""
+    import shutil
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from eval.carla_v4_action_reel import evaluate_v4_30routes_and_action_reel
+    from sim.carla_env import CarlaServerProcess
+
+    cands = [
+        p
+        for p in (
+            Path("/checkpoints/policy/policy_v4_rl.pt"),
+            Path("/checkpoints/policy/policy_v4_dagger.pt"),
+            Path("/checkpoints/policy/policy_v4_perc.pt"),
+        )
+        if p.is_file()
+    ]
+    if not cands:
+        raise FileNotFoundError("No V4 checkpoints found in /checkpoints/policy/")
+
+    out_dir = Path("/checkpoints/v4_eval_reel")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    best_ckpt = Path("/checkpoints/policy/policy_v4_best.pt")
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        chosen = cands[0]
+        if len(cands) > 1:
+            best_s = -1.0
+            for c in cands:
+                sub = evaluate_v4_30routes_and_action_reel(
+                    c,
+                    num_routes=6,
+                    max_steps_per_route=450,
+                    output_dir=out_dir / f"pick_{c.stem}",
+                    build_reel=False,
+                )
+                print(
+                    f"[V4 Candidate {c.name}] score={sub['mean_driving_score']} comp={sub['mean_route_completion_pct']}%",
+                    flush=True,
+                )
+                if sub["mean_driving_score"] > best_s:
+                    best_s = sub["mean_driving_score"]
+                    chosen = c
+        shutil.copy2(chosen, best_ckpt)
+        res = evaluate_v4_30routes_and_action_reel(
+            best_ckpt,
+            num_routes=30,
+            max_steps_per_route=800,
+            output_dir=out_dir,
         )
     ckpt_vol.commit()
     return res

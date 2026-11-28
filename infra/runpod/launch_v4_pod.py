@@ -1,4 +1,4 @@
-"""RunPod NVIDIA A40 Launcher & Monitor for FSD-CARLA V4 (CARLA 1.0 UE 5.8)."""
+"""RunPod NVIDIA A40 Launcher & Monitor for FSD-CARLA V4 Stage 2 (Pure GPU Stride-4 BF16 Training)."""
 
 from __future__ import annotations
 
@@ -7,12 +7,10 @@ import json
 import os
 import shlex
 import subprocess
-import sys
 import urllib.request
 from pathlib import Path
 
 RUNPOD_GQL = "https://api.runpod.io/graphql"
-CARLA_LAYER_DIGEST = "sha256:fe7029fbc9e0563489cc94d7db43ac6eb90e53bb86c324eadcd27f51bb483b37"
 
 
 def _load_env_key(name: str, env_file: Path = Path(".env")) -> str:
@@ -24,6 +22,22 @@ def _load_env_key(name: str, env_file: Path = Path(".env")) -> str:
             if line.startswith(f"{name}="):
                 return line.split("=", 1)[1].strip()
     raise RuntimeError(f"Missing {name} in environment or {env_file}")
+
+
+def _load_modal_tokens() -> tuple[str, str]:
+    tid = os.getenv("MODAL_TOKEN_ID", "").strip()
+    tsec = os.getenv("MODAL_TOKEN_SECRET", "").strip()
+    if tid and tsec:
+        return tid, tsec
+    cfg = Path.home() / ".modal.toml"
+    if cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s.startswith("token_id") and "=" in s:
+                tid = s.split("=", 1)[1].strip().strip("\"'")
+            elif s.startswith("token_secret") and "=" in s:
+                tsec = s.split("=", 1)[1].strip().strip("\"'")
+    return tid, tsec
 
 
 def _gql(key: str, query: str, variables: dict | None = None) -> dict:
@@ -83,6 +97,7 @@ def check_gpu_stock(key: str) -> dict:
 def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
     pub_key = _read_local_ssh_pubkey()
     wb_key = _find_wandb_key()
+    modal_tid, modal_tsec = _load_modal_tokens()
     env_vars = [
         {"key": "PUBLIC_KEY", "value": pub_key},
         {"key": "NVIDIA_VISIBLE_DEVICES", "value": "all"},
@@ -92,6 +107,9 @@ def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
     if wb_key:
         env_vars.append({"key": "WANDB_API_KEY", "value": wb_key})
         env_vars.append({"key": "WANDB_BASE_URL", "value": "https://api.forge.coreweave.com"})
+    if modal_tid and modal_tsec:
+        env_vars.append({"key": "MODAL_TOKEN_ID", "value": modal_tid})
+        env_vars.append({"key": "MODAL_TOKEN_SECRET", "value": modal_tsec})
 
     mut = """mutation($input: PodFindAndDeployOnDemandInput!) {
       podFindAndDeployOnDemand(input: $input) {
@@ -101,8 +119,8 @@ def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
     inp = {
         "cloudType": cloud_type,
         "gpuCount": 1,
-        "volumeInGb": 120,
-        "containerDiskInGb": 40,
+        "volumeInGb": 50,
+        "containerDiskInGb": 30,
         "minVcpuCount": 8,
         "minMemoryInGb": 32,
         "gpuTypeId": "NVIDIA A40",
@@ -147,35 +165,15 @@ def _run_ssh(ip: str, port: int, remote_cmd: str, check: bool = True) -> subproc
 
 
 def _bootstrap_script() -> str:
-    return f"""#!/usr/bin/env bash
+    return """#!/usr/bin/env bash
 set -euo pipefail
 set -a
 [ -f /etc/rp_environment ] && source /etc/rp_environment
 set +a
 
-echo "[Bootstrap] Installing system Vulkan/GL/ffmpeg deps..."
-apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \\
-  libvulkan1 mesa-vulkan-drivers vulkan-tools libomp5 libsdl2-2.0-0 libgl1 libglib2.0-0 ffmpeg xdg-user-dirs curl git
-
-id carla >/dev/null 2>&1 || useradd -m carla
-
-if [ ! -f /workspace/CarlaUnreal.sh ]; then
-  echo "[Bootstrap] Streaming CARLA 1.0 (UE 5.8) layer into /workspace..."
-  TOK=$(python3 -c 'import json, urllib.request; print(json.loads(urllib.request.urlopen("https://auth.docker.io/token?service=registry.docker.io&scope=repository:carlasim/carla:pull").read())["token"])')
-  curl -fSL -H "Authorization: Bearer $TOK" \\
-    "https://registry-1.docker.io/v2/carlasim/carla/blobs/{CARLA_LAYER_DIGEST}" \\
-    | tar -xz -C /
-fi
-
-test -f /workspace/CarlaUnreal.sh
-chown -R carla:carla /workspace/CarlaUnreal* /workspace/Engine /workspace/PythonAPI
-chmod +x /workspace/CarlaUnreal.sh
-
-echo "[Bootstrap] Installing Python deps & CARLA wheel..."
+echo "[Bootstrap] Installing pure-GPU PyTorch/timm/Modal deps..."
 pip install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124
-pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm wandb scipy
-pip install --no-cache-dir -q /workspace/PythonAPI/carla/dist/*cp310*.whl
+pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm wandb scipy modal
 
 if [ ! -d /root/fsd-carla/.git ]; then
   git clone https://github.com/AdrianTuci1/fsd-carla.git /root/fsd-carla
@@ -183,9 +181,12 @@ else
   git -C /root/fsd-carla pull --ff-only
 fi
 
+mkdir -p /workspace/ue58_v4_dataset /workspace/v4_outputs
+echo "[Bootstrap] Downloading ue58_v4_dataset from Modal Volume fsd-carla-data..."
+modal volume get fsd-carla-data /ue58_v4_dataset /workspace/ --force
+ls -1 /workspace/ue58_v4_dataset/ep_*.npz | wc -l
+
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-ls -la /usr/share/vulkan/icd.d /etc/vulkan/icd.d || true
-runuser -u carla -- vulkaninfo --summary 2>&1 | head -n 30 || true
 echo "BOOTSTRAP_DONE"
 """
 
@@ -200,22 +201,31 @@ def bootstrap_pod(ip: str, port: int, background: bool = False) -> None:
     _run_ssh(ip, port, cmd, check=True)
 
 
-def start_pipeline(ip: str, port: int, stage: str = "all", episodes: int = 150) -> None:
+def start_pipeline(ip: str, port: int, stage: str = "train_perc", episodes: int = 120) -> None:
+    upload_tail = ""
+    if stage in ("train_perc", "all"):
+        upload_tail = (
+            " && modal volume put fsd-carla-checkpoints /workspace/v4_outputs/policy_v4_perc.pt /policy/policy_v4_perc.pt --force"
+            " && modal volume put fsd-carla-checkpoints /workspace/v4_outputs/v4_perception_metrics.json /v4_training/v4_perception_metrics.json --force"
+            " && echo STAGE2_UPLOAD_DONE"
+        )
     remote_cmd = (
         "bash -lc "
         + shlex.quote(
             "set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; "
-            f"cd /root/fsd-carla && nohup python3 -u -m training.train_v4_pipeline "
-            f"--stage {shlex.quote(stage)} --episodes {int(episodes)} "
-            "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs "
-            "> /workspace/v4_pipeline.log 2>&1 < /dev/null &"
+            f"cd /root/fsd-carla && nohup bash -c "
+            + shlex.quote(
+                f"python3 -u -m training.train_v4_pipeline --stage {shlex.quote(stage)} --episodes {int(episodes)} "
+                "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs" + upload_tail
+            )
+            + " > /workspace/v4_pipeline.log 2>&1 < /dev/null &"
         )
     )
     _run_ssh(ip, port, remote_cmd, check=True)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RunPod NVIDIA A40 Manager for FSD-CARLA V4")
+    parser = argparse.ArgumentParser(description="RunPod NVIDIA A40 Manager for FSD-CARLA V4 Stage 2")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("stock")
 
@@ -231,8 +241,8 @@ def main() -> None:
 
     pp = sub.add_parser("start-pipeline")
     pp.add_argument("--pod-id", required=True)
-    pp.add_argument("--stage", default="all")
-    pp.add_argument("--episodes", type=int, default=150)
+    pp.add_argument("--stage", default="train_perc")
+    pp.add_argument("--episodes", type=int, default=120)
 
     sshp = sub.add_parser("ssh")
     sshp.add_argument("--pod-id", required=True)
