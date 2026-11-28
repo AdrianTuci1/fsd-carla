@@ -472,29 +472,29 @@ def train_v4_perception(
     stride = int(bb.get("fpn_stride", 4))
     feat_hw = (288 // stride, 512 // stride) if bb["name"] == "convnext_tiny" else (20, 36)
 
-    train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
-    val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
+    train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
+    val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
 
-    nw = int(tr.get("num_workers", 6))
-    pf = int(tr.get("prefetch_factor", 3))
+    nw = int(tr.get("num_workers", 5))
+    pf = int(tr.get("prefetch_factor", 2))
     train_loader = DataLoader(
         train_ds,
         batch_size=int(tr["batch_size"]),
-        sampler=GroupedShardSampler(train_ds, group_size=4, shuffle=True),
+        sampler=GroupedShardSampler(train_ds, group_size=2, shuffle=True),
         num_workers=nw,
         pin_memory=True,
         persistent_workers=(nw > 0),
         prefetch_factor=(pf if nw > 0 else None),
         worker_init_fn=_worker_init_fn,
     )
-    val_nw = min(4, nw)
+    val_nw = min(2, nw)
     val_loader = DataLoader(
         val_ds,
         batch_size=int(tr["batch_size"]),
         shuffle=False,
         num_workers=val_nw,
         pin_memory=True,
-        persistent_workers=(val_nw > 0),
+        persistent_workers=False,
         prefetch_factor=(2 if val_nw > 0 else None),
         worker_init_fn=_worker_init_fn,
     )

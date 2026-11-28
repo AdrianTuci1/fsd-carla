@@ -70,8 +70,8 @@ training:
   batch_size: 24
   grad_accum_steps: 1
   train_window_size: 2
-  num_workers: 8
-  prefetch_factor: 3
+  num_workers: 5
+  prefetch_factor: 2
   precision: bf16
   lr: 5.0e-4
   backbone_lr_scale: 0.15
