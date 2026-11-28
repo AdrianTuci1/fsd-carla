@@ -19,7 +19,7 @@ import yaml
 BEV_GRID_SIZE = 128
 BEV_OUT_SIZE = 256
 VOXEL_Z_BINS = 8
-BEV_SEM_CHANNELS = 5          # vehicle, pedestrian, obstacle, drivable, construction
+BEV_SEM_CHANNELS = 8          # vehicle, pedestrian, obstacle, drivable, construction, lane_dashed, lane_solid, crosswalk
 BEV_X_RANGE = (-16.0, 48.0)   # 64m longitudinal -> 0.5m/cell @ 128, 0.25m/cell @ 256
 BEV_Y_RANGE = (-24.0, 24.0)   # 48m lateral -> 0.375m/cell @ 128, 0.1875m/cell @ 256
 BEV_Z_RANGE = (0.0, 4.0)      # 4.0m height -> 0.5m/voxel slice @ 8 bins

@@ -131,6 +131,7 @@ def _stamp_hud_and_write(
         front_rgb_hr=front_hr,
         sign_probs=ctrl["sign_probs"],
         sign_dist_m=ctrl["sign_dist_m"],
+        pred_vox_probs=ctrl.get("voxel_occ_probs"),
     )
     gear_col = (240, 145, 45) if gear_label == "R" else ((55, 195, 115) if gear_label == "D" else (160, 175, 200))
     cv2.rectangle(frame_rgb, (790, 10), (956, 44), gear_col, -1)

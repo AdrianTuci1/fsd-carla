@@ -173,6 +173,9 @@ def _draw_bev_panel(
     lookahead_pt: np.ndarray,
     steer: float,
     brake: float,
+    pred_vox_probs: np.ndarray | None = None,
+    tl_probs: np.ndarray | None = None,
+    tl_dist_m: float = -1.0,
 ) -> np.ndarray:
     """Render an intuitive, true-to-scale HD Bird's-Eye View map with road edges, actors, ego & route."""
     canvas = np.full((panel_h, panel_w, 3), 16, dtype=np.uint8)
@@ -208,16 +211,70 @@ def _draw_bev_panel(
     road_contours, _ = cv2.findContours(road_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(canvas, road_contours, -1, (95, 165, 245), 2, lineType=cv2.LINE_AA)
 
+    # 1b. Crosswalks (ch7 zebra-striped), Dashed lane dividers (ch5 ridge-NMS), Solid lines (ch6 ridge-NMS)
+    if c_sem >= 8:
+        cw_mask = (up_sem[7] > 0.50).astype(np.uint8)
+        if cw_mask.any():
+            zebra = ((np.arange(panel_h)[:, None] // 7) % 2 == 0).astype(np.uint8)
+            cw_bars = (cw_mask & zebra) > 0
+            cw_tint = canvas.copy()
+            cw_tint[cw_bars] = (210, 240, 255)
+            canvas = cv2.addWeighted(canvas, 0.35, cw_tint, 0.65, 0.0)
+            cw_cnts, _ = cv2.findContours(cw_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(canvas, cw_cnts, -1, (190, 235, 255), 1, lineType=cv2.LINE_AA)
+
+        prob_d = up_sem[5].astype(np.float32)
+        d_lr = cv2.dilate(prob_d, np.ones((1, 7), np.float32))
+        d_ud = cv2.dilate(prob_d, np.ones((7, 1), np.float32))
+        ridge_d = ((prob_d >= 0.52) & ((prob_d >= d_lr - 1e-4) | (prob_d >= d_ud - 1e-4))).astype(np.uint8)
+        ridge_d = cv2.dilate(ridge_d, np.ones((2, 2), np.uint8), iterations=1)
+        canvas[ridge_d > 0] = (225, 235, 248)
+
+        prob_s = up_sem[6].astype(np.float32)
+        s_lr = cv2.dilate(prob_s, np.ones((1, 9), np.float32))
+        s_ud = cv2.dilate(prob_s, np.ones((9, 1), np.float32))
+        ridge_s = ((prob_s >= 0.58) & ((prob_s >= s_lr - 1e-4) | (prob_s >= s_ud - 1e-4))).astype(np.uint8)
+        ridge_s = cv2.dilate(ridge_s, np.ones((2, 2), np.uint8), iterations=1)
+        canvas[ridge_s > 0] = (255, 208, 45)
+
+    # 1c. Elevated 3D Voxel Occupancy overlay (Z > 0.5m bins 1..7)
+    if pred_vox_probs is not None and pred_vox_probs.shape[0] >= 2:
+        elev_bins = pred_vox_probs[1:] > 0.52
+        if elev_bins.any():
+            h_idx = np.zeros(elev_bins.shape[1:], dtype=np.uint8)
+            for zi in range(elev_bins.shape[0]):
+                h_idx[elev_bins[zi]] = zi + 1
+            up_h = cv2.resize(h_idx, (panel_w, panel_h), interpolation=cv2.INTER_NEAREST)
+            vox_mask = (up_h > 0).astype(np.uint8)
+            vox_tint = canvas.copy()
+            vox_tint[up_h >= 1] = (45, 165, 195)
+            vox_tint[up_h >= 3] = (95, 145, 235)
+            vox_tint[up_h >= 5] = (175, 105, 255)
+            canvas = cv2.addWeighted(canvas, 0.78, vox_tint, 0.22, 0.0)
+            vcnts, _ = cv2.findContours(vox_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(canvas, vcnts, -1, (125, 225, 255), 1, lineType=cv2.LINE_AA)
+
     # 2. Predicted construction (ch4), obstacles (ch2), vehicles (ch0), pedestrians (ch1)
     layer_specs = [
         (2, 0.45, (235, 145, 30), (255, 190, 90)),    # Obstacles: amber
         (0, 0.45, (205, 45, 55), (255, 105, 110)),    # Vehicles: red
-        (1, 0.38, (215, 45, 205), (255, 130, 245)),   # Pedestrians: magenta
+        (1, 0.58, (215, 45, 205), (255, 130, 245)),   # Pedestrians: magenta
     ]
     if c_sem >= 5:
         layer_specs.insert(0, (4, 0.42, (255, 115, 25), (255, 210, 120)))  # Work zone: bright orange
     for ch, thr, fill_col, edge_col in layer_specs:
         mask = (up_sem[ch] > thr).astype(np.uint8)
+        if ch == 1 and mask.any():
+            n_lbl, lbls, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+            filtered_ped = np.zeros_like(mask)
+            for li in range(1, n_lbl):
+                area = int(stats[li, cv2.CC_STAT_AREA])
+                bw = max(1, int(stats[li, cv2.CC_STAT_WIDTH]))
+                bh = max(1, int(stats[li, cv2.CC_STAT_HEIGHT]))
+                aspect = max(bw / bh, bh / bw)
+                if area <= 1200 and aspect <= 3.8:
+                    filtered_ped[lbls == li] = 1
+            mask = filtered_ped
         if mask.any():
             tint = canvas.copy()
             tint[mask > 0] = fill_col
@@ -279,6 +336,30 @@ def _draw_bev_panel(
     cv2.line(canvas, (ego_cx, ego_ry), ld_px, (255, 255, 255), 1, lineType=cv2.LINE_AA)
     cv2.circle(canvas, ld_px, 8, (255, 255, 255), 2, lineType=cv2.LINE_AA)
     cv2.putText(canvas, "Ld", (ld_px[0] + 10, ld_px[1] + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+
+    # 6b. Illuminated Traffic Light stop-line + icon directly on BEV map
+    if tl_probs is not None and len(tl_probs) >= 4:
+        tl_idx = int(np.argmax(tl_probs))
+        tl_conf = float(tl_probs[tl_idx])
+        if tl_idx in (1, 2, 3) and tl_conf >= 0.40 and 0.5 <= tl_dist_m <= 42.0:
+            tl_x = float(tl_dist_m)
+            tl_y = 0.0
+            if route_waypoints is not None and len(route_waypoints) > 0:
+                dists_r = np.linalg.norm(np.asarray(route_waypoints, dtype=np.float32), axis=-1)
+                best_i = int(np.argmin(np.abs(dists_r - tl_x)))
+                tl_y = float(route_waypoints[best_i, 1])
+            bar_l = _bev_xy_to_px(tl_x, tl_y + 1.9, panel_w, panel_h)
+            bar_r = _bev_xy_to_px(tl_x, tl_y - 1.9, panel_w, panel_h)
+            tl_col = _TL_COLORS_RGB.get(tl_idx, (245, 65, 75))
+            cv2.line(canvas, bar_l, bar_r, tl_col, 4, lineType=cv2.LINE_AA)
+            icx = min(panel_w - 64, max(24, bar_r[0] + 18))
+            icy = max(36, min(panel_h - 36, bar_r[1]))
+            cv2.rectangle(canvas, (icx - 10, icy - 22), (icx + 10, icy + 22), (28, 32, 40), -1)
+            cv2.rectangle(canvas, (icx - 10, icy - 22), (icx + 10, icy + 22), (220, 230, 245), 1)
+            for b_idx, b_dy, b_col in ((3, -13, (245, 65, 75)), (2, 0, (245, 200, 50)), (1, 13, (50, 225, 110))):
+                lit = b_col if tl_idx == b_idx else (52, 56, 66)
+                cv2.circle(canvas, (icx, icy + b_dy), 5 if tl_idx == b_idx else 4, lit, -1, lineType=cv2.LINE_AA)
+            cv2.putText(canvas, f"{_TL_LABELS[tl_idx]} {tl_x:.0f}m", (icx + 14, icy + 5), cv2.FONT_HERSHEY_SIMPLEX, 0.42, tl_col, 2)
 
     # 7. Crisp Ego Car Graphic at (0, 0): 4.6m long x 2.0m wide + turned front wheels + brake lights
     hl_m, hw_m = 2.3, 1.0
@@ -494,6 +575,7 @@ def render_cockpit_frame(
     front_rgb_hr: np.ndarray | None = None,
     sign_probs: np.ndarray | None = None,
     sign_dist_m: float = -1.0,
+    pred_vox_probs: np.ndarray | None = None,
 ) -> np.ndarray:
     """Render a crisp 1920x1080 HD driving-decision cockpit frame (RGB uint8)."""
     canvas = np.full((1080, 1920, 3), 14, dtype=np.uint8)
@@ -564,19 +646,19 @@ def render_cockpit_frame(
     legend = np.full((180, 960, 3), 20, dtype=np.uint8)
     cv2.putText(legend, "BIRD'S-EYE VIEW LEGEND (WHAT EVERY ELEMENT MEANS)", (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (230, 238, 250), 2)
     legend_entries = [
-        ((34, 62, 108), "Drivable Road + Light-Blue Road Edges"),
-        ((0, 225, 255), "Cyan Dashed: GPS Route / Destination (from Maps)"),
-        ((60, 245, 130), "Green Path + White 'Ld': Predicted Trajectory & Lookahead"),
-        ((250, 220, 60), "Yellow Dashed: Expert GT Trajectory Reference"),
-        ((205, 45, 55), "Red Fill + White Box: Predicted / GT Vehicles"),
-        ((215, 45, 205), "Magenta + 'PED': Pedestrians   |   Amber: Obstacles"),
+        ((34, 62, 108), "Drivable Road + Edges | Cyan Dashed: GPS Route"),
+        ((255, 200, 45), "Yellow/White Lines: Solid & Dashed Lanes | Crosswalk"),
+        ((60, 245, 130), "Green Path + 'Ld': Policy Trajectory & Lookahead"),
+        ((95, 145, 235), "Teal/Purple 3D Voxels (Z>0.5m) + Illuminated BEV TL"),
+        ((205, 45, 55), "Red Fill + White Box: Vehicles | Amber: Workzone/Obs"),
+        ((215, 45, 205), "Magenta + 'PED': Pedestrians | Yellow Dashed: Expert"),
     ]
     for i, (col, text) in enumerate(legend_entries):
         col_x = 18 + (i % 2) * 480
         row_y = 54 + (i // 2) * 38
         cv2.rectangle(legend, (col_x, row_y - 12), (col_x + 22, row_y + 8), col, -1)
         cv2.rectangle(legend, (col_x, row_y - 12), (col_x + 22, row_y + 8), (210, 220, 235), 1)
-        cv2.putText(legend, text, (col_x + 32, row_y + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (215, 225, 235), 1)
+        cv2.putText(legend, text, (col_x + 32, row_y + 3), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (215, 225, 235), 1)
     canvas[900:1080, 0:960] = legend
 
     # --- Center-Right Column: True-Scale 1:1 HD Bird's-Eye View (x=960..1580, y=54..1080) ---
@@ -591,6 +673,9 @@ def render_cockpit_frame(
         lookahead_pt=lookahead_pt,
         steer=cmd.steer,
         brake=cmd.brake,
+        pred_vox_probs=pred_vox_probs,
+        tl_probs=tl_probs,
+        tl_dist_m=tl_dist_m,
     )
     canvas[54:870, 964:1576] = bev_panel
 
@@ -784,6 +869,7 @@ def generate_demo_video(
                     )
 
                 sem_probs = torch.sigmoid(perc["bev_semantic_logits"][0]).float().cpu().numpy()
+                vox_probs = torch.sigmoid(perc["voxel_occ_logits"][0]).float().cpu().numpy()
                 pred_wps = pred["waypoints"][0].float().cpu().numpy()
                 raw_target_speed = float(pred["target_speed"][0].item())
                 stop_prob = float(torch.sigmoid(pred["stop_logit"][0]).item())
@@ -801,6 +887,7 @@ def generate_demo_video(
                     tl_dist_m=tl_dist_m,
                     sign_probs=sign_probs,
                     sign_dist_m=sign_dist_m,
+                    voxel_occ_probs=vox_probs,
                 )
                 cmd = pid.step(
                     waypoints=pred_wps,
@@ -829,6 +916,7 @@ def generate_demo_video(
                     front_rgb_hr=front_hr,
                     sign_probs=sign_probs,
                     sign_dist_m=sign_dist_m,
+                    pred_vox_probs=vox_probs,
                 )
                 writer.write(cv2.cvtColor(cockpit_rgb, cv2.COLOR_RGB2BGR))
                 rendered_count += 1

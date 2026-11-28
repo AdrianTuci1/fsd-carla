@@ -368,11 +368,32 @@ class TemporalMemoryQueue(nn.Module):
         return curr_tokens
 
 
+def expand_legacy_bev_state_dict(
+    state: dict[str, torch.Tensor],
+    target_sem_channels: int = BEV_SEM_CHANNELS,
+) -> dict[str, torch.Tensor]:
+    """Expand 5-channel BEV semantic output layer weights/bias to target_sem_channels (preserving 0..4)."""
+    out = dict(state)
+    for k, v in list(out.items()):
+        if k.endswith("bev_unet.sem_up.3.weight") and v.dim() == 4 and v.shape[0] < target_sem_channels:
+            c_old = v.shape[0]
+            new_w = torch.randn((target_sem_channels, *v.shape[1:]), dtype=v.dtype, device=v.device) * 0.02
+            new_w[:c_old].copy_(v)
+            out[k] = new_w
+        elif k.endswith("bev_unet.sem_up.3.bias") and v.dim() == 1 and v.shape[0] < target_sem_channels:
+            c_old = v.shape[0]
+            new_b = torch.full((target_sem_channels,), -2.5, dtype=v.dtype, device=v.device)
+            new_b[:c_old].copy_(v)
+            out[k] = new_b
+    return out
+
+
 def _bev_focal_plus_dice_loss(
     logits: torch.Tensor,
     targets: torch.Tensor,
     pos_weights: torch.Tensor,
     gamma: float = 2.0,
+    dice_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Combined weighted Binary Focal + Soft-Dice Loss (fixes small-object BEV IoU)."""
     bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
@@ -390,7 +411,11 @@ def _bev_focal_plus_dice_loss(
     t_sum = t_flat.sum(dim=(0, 2))
     dice_per_ch = 1.0 - (2.0 * inter + 1.0) / (p_sum + t_sum + 1.0)
     present = (t_sum >= 1.0).to(dice_per_ch.dtype)
-    dice_loss = (dice_per_ch * present).sum() / present.sum().clamp(min=1.0)
+    if dice_weights is not None:
+        w_d = dice_weights.to(device=dice_per_ch.device, dtype=dice_per_ch.dtype)
+        dice_loss = (dice_per_ch * w_d * present).sum() / (w_d * present).sum().clamp(min=1.0)
+    else:
+        dice_loss = (dice_per_ch * present).sum() / present.sum().clamp(min=1.0)
     return focal_loss + 1.0 * dice_loss
 
 
@@ -625,8 +650,17 @@ class VectorSpaceEncoder(nn.Module):
         if gt_sem.shape[-2:] != sem_logits.shape[-2:]:
             gt_sem = F.interpolate(gt_sem, size=sem_logits.shape[-2:], mode="nearest")
 
-        pos_w = torch.tensor([5.0, 24.0, 14.0, 1.5, 18.0], device=device, dtype=gt_sem.dtype)[: sem_logits.shape[1]]
-        occ_loss = _bev_focal_plus_dice_loss(sem_logits, gt_sem, pos_w)
+        pos_w = torch.tensor(
+            [5.0, 42.0, 14.0, 1.5, 18.0, 12.0, 14.0, 20.0],
+            device=device,
+            dtype=gt_sem.dtype,
+        )[: sem_logits.shape[1]]
+        dice_w = torch.tensor(
+            [1.0, 2.2, 1.2, 1.0, 1.2, 1.3, 1.4, 1.6],
+            device=device,
+            dtype=gt_sem.dtype,
+        )[: sem_logits.shape[1]]
+        occ_loss = _bev_focal_plus_dice_loss(sem_logits, gt_sem, pos_w, dice_weights=dice_w)
 
         vel_pred = perc_out["bev_velocity"]
         gt_vel = batch["bev_velocity"].to(device=device, dtype=vel_pred.dtype)

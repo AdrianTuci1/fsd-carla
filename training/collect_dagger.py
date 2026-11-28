@@ -63,6 +63,7 @@ def _extract_frozen_context(
         "pred_target_speed": float(pred["target_speed"][0, 0].float().cpu().item()),
         "pred_stop_prob": float(torch.sigmoid(pred["stop_logit"][0, 0]).float().cpu().item()),
         "bev_sem_probs": torch.sigmoid(perc_out["bev_semantic_logits"][0].float()).cpu().numpy(),
+        "vox_probs": torch.sigmoid(perc_out["voxel_occ_logits"][0].float()).cpu().numpy(),
         "tl_probs": torch.softmax(perc_out["tl_logits"][0].float(), dim=-1).cpu().numpy(),
         "tl_dist_m": float(perc_out["tl_dist"][0, 0].float().cpu().item()),
         "sign_probs": torch.softmax(perc_out["sign_logits"][0].float(), dim=-1).cpu().numpy(),
@@ -178,6 +179,7 @@ def run_dagger_training(
                         safe = shield.filter_controls(
                             diag["pred_waypoints"], diag["pred_target_speed"], diag["pred_stop_prob"],
                             diag["bev_sem_probs"], diag["tl_probs"], diag["tl_dist_m"], diag["sign_probs"], diag["sign_dist_m"],
+                            voxel_occ_probs=diag["vox_probs"],
                         )
                         stp_p = safe.stop_prob
                         if safe.reason == "CLEAR" and sample.ego_speed_mps < 1.2 and safe.target_speed >= 1.5:

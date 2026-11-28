@@ -14,7 +14,7 @@ from models.geometry import compute_static_camera_rays, load_sensor_rig
 from models.pid_controller import PurePursuitPID
 from models.reality_view_dit import FrozenCausalVAE, RealityViewDiT
 from models.safety_shield import SafetyShield
-from models.vector_space import SimpleBEVProjector, VectorSpaceEncoder
+from models.vector_space import SimpleBEVProjector, VectorSpaceEncoder, expand_legacy_bev_state_dict
 
 
 def test_simple_bev_projection_and_safety_shield() -> None:
@@ -30,7 +30,7 @@ def test_simple_bev_projection_and_safety_shield() -> None:
     # Verify SafetyShield brakes on RED_LIGHT, STOP_SIGN, WORK_ZONE, and PEDESTRIAN_IN_PATH
     shield = SafetyShield()
     wps = np.stack([np.linspace(2.0, 16.0, 8), np.zeros(8)], axis=-1)
-    clear_bev = np.zeros((5, 256, 256), dtype=np.float32)
+    clear_bev = np.zeros((8, 256, 256), dtype=np.float32)
 
     out_red = shield.filter_controls(
         wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=clear_bev,
@@ -47,14 +47,69 @@ def test_simple_bev_projection_and_safety_shield() -> None:
     assert out_stop.reason == "STOP_SIGN"
     assert out_stop.target_speed == 0.0
 
-    ped_bev = np.zeros((5, 256, 256), dtype=np.float32)
-    ped_bev[1, :, :] = 0.9
+    r_x4_256 = int(round((48.0 - 4.0) / 64.0 * 255))
+    c_y0_256 = int(round((24.0 - 0.0) / 48.0 * 255))
+    ped_bev = np.zeros((8, 256, 256), dtype=np.float32)
+    ped_bev[1, r_x4_256 - 3 : r_x4_256 + 4, c_y0_256 - 3 : c_y0_256 + 4] = 0.9
     out_ped = shield.filter_controls(
         wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=ped_bev,
         tl_probs=np.array([0.8, 0.1, 0.05, 0.05]), tl_dist_m=-1.0,
     )
     assert out_ped.reason == "PEDESTRIAN_IN_PATH"
     assert out_ped.target_speed == 0.0 and out_ped.stop_prob >= 0.9
+
+    # Reject isolated 2-px flat road reflection when elevated 3D voxels are empty
+    r_x8_256 = int(round((48.0 - 8.0) / 64.0 * 255))
+    noise_bev = np.zeros((8, 256, 256), dtype=np.float32)
+    noise_bev[2, r_x8_256 : r_x8_256 + 2, c_y0_256] = 0.9
+    zero_vox = np.zeros((8, 128, 128), dtype=np.float32)
+    out_noise = shield.filter_controls(
+        wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=noise_bev,
+        tl_probs=np.array([0.9, 0.05, 0.03, 0.02]), tl_dist_m=-1.0, voxel_occ_probs=zero_vox,
+    )
+    assert out_noise.reason == "CLEAR"
+
+    # Trigger OBSTACLE_IN_PATH for >=6-px cluster confirmed by elevated 3D voxel occupancy (Z > 0.5m)
+    obs_bev = np.zeros((8, 256, 256), dtype=np.float32)
+    obs_bev[2, r_x8_256 - 2 : r_x8_256 + 2, c_y0_256 - 1 : c_y0_256 + 2] = 0.9
+    r_x8_128 = int(round((48.0 - 8.0) / 64.0 * 127))
+    c_y0_128 = int(round((24.0 - 0.0) / 48.0 * 127))
+    elev_vox = np.zeros((8, 128, 128), dtype=np.float32)
+    elev_vox[2, r_x8_128 - 1 : r_x8_128 + 2, c_y0_128 - 1 : c_y0_128 + 2] = 0.8
+    out_obs = shield.filter_controls(
+        wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=obs_bev,
+        tl_probs=np.array([0.9, 0.05, 0.03, 0.02]), tl_dist_m=-1.0, voxel_occ_probs=elev_vox,
+    )
+    assert out_obs.reason == "OBSTACLE_IN_PATH"
+
+    # Catch pedestrian stepping off curb at x=12.0m, y=1.75m (outside narrow +-1.15m corridor, inside +-2.0m)
+    r_ped = int(round((48.0 - 12.0) / 64.0 * 255))
+    c_ped = int(round((24.0 - 1.75) / 48.0 * 255))
+    curb_ped_bev = np.zeros((8, 256, 256), dtype=np.float32)
+    curb_ped_bev[1, r_ped - 1 : r_ped + 2, c_ped - 1 : c_ped + 2] = 0.80
+    out_curb_ped = shield.filter_controls(
+        wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=curb_ped_bev,
+        tl_probs=np.array([0.9, 0.05, 0.03, 0.02]), tl_dist_m=-1.0, voxel_occ_probs=zero_vox,
+    )
+    assert out_curb_ped.reason == "PEDESTRIAN_IN_PATH"
+
+    # Reject elongated curb-fringe pedestrian smudge (40px long x 3px wide, borderline prob 0.60)
+    smudge_ped_bev = np.zeros((8, 256, 256), dtype=np.float32)
+    smudge_ped_bev[1, r_ped - 20 : r_ped + 20, c_ped - 1 : c_ped + 2] = 0.60
+    out_smudge = shield.filter_controls(
+        wps, target_speed=10.0, stop_prob=0.1, bev_semantic_probs=smudge_ped_bev,
+        tl_probs=np.array([0.9, 0.05, 0.03, 0.02]), tl_dist_m=-1.0, voxel_occ_probs=zero_vox,
+    )
+    assert out_smudge.reason == "CLEAR"
+
+    # Verify legacy 5-ch -> 8-ch weight expansion preserves channels 0..4 verbatim
+    w5 = torch.arange(5 * 4 * 3 * 3, dtype=torch.float32).reshape(5, 4, 3, 3)
+    b5 = torch.tensor([0.1, 0.2, 0.3, 0.4, 0.5])
+    exp = expand_legacy_bev_state_dict({"vector_space.bev_unet.sem_up.3.weight": w5, "vector_space.bev_unet.sem_up.3.bias": b5})
+    assert exp["vector_space.bev_unet.sem_up.3.weight"].shape == (8, 4, 3, 3)
+    assert exp["vector_space.bev_unet.sem_up.3.bias"].shape == (8,)
+    assert torch.equal(exp["vector_space.bev_unet.sem_up.3.weight"][:5], w5)
+    assert torch.equal(exp["vector_space.bev_unet.sem_up.3.bias"][:5], b5)
 
 
 def test_module1_vector_space_perception_and_xai() -> None:
@@ -82,7 +137,7 @@ def test_module1_vector_space_perception_and_xai() -> None:
 
     front_hr = torch.rand(2, 3, 576, 1024)
     perc = vs.predict_perception(tokens, front_cam_feats=feats_seq[:, -1, 0], front_rgb=front_hr)
-    assert perc["bev_semantic_logits"].shape == (2, 5, 256, 256)
+    assert perc["bev_semantic_logits"].shape == (2, 8, 256, 256)
     assert perc["bev_velocity"].shape == (2, 2, 128, 128)
     assert perc["voxel_occ_logits"].shape == (2, 8, 128, 128)
     assert perc["tl_logits"].shape == (2, 4)
@@ -92,7 +147,7 @@ def test_module1_vector_space_perception_and_xai() -> None:
     assert perc["semantic_tokens"].shape == (2, 3, 64)
 
     dummy_batch = {
-        "bev_semantic": torch.zeros(2, 5, 256, 256),
+        "bev_semantic": torch.zeros(2, 8, 256, 256),
         "bev_velocity": torch.zeros(2, 2, 128, 128),
         "bev_vel_mask": torch.ones(2, 1, 128, 128),
         "voxel_occ": torch.zeros(2, 8, 128, 128),

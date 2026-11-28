@@ -101,14 +101,23 @@ def test_bench2drive_v004_adapter_with_boxes_and_traffic_lights(tmp_path: Path) 
     assert item["voxel_occ"].shape == (8, 128, 128)
     assert int(item["sign_state"].item()) == 1
 
-    bev = rasterize_bev_targets(frames[0].agents, frames[0].route_waypoints, frames[0].expert_waypoints)
-    assert bev["bev_semantic"].shape == (5, 256, 256)
+    mock_map_bev = {
+        "drivable_lanes": np.array([[2.0, 0.0, 22.0, 0.0, 3.6]], dtype=np.float32),
+        "lane_dashed": np.array([[2.0, -1.8, 22.0, -1.8]], dtype=np.float32),
+        "lane_solid": np.array([[2.0, 1.8, 22.0, 1.8]], dtype=np.float32),
+        "crosswalk_polys": [np.array([[10.0, -2.0], [13.0, -2.0], [13.0, 2.0], [10.0, 2.0]], dtype=np.float32)],
+    }
+    bev = rasterize_bev_targets(frames[0].agents, frames[0].route_waypoints, frames[0].expert_waypoints, map_bev=mock_map_bev)
+    assert bev["bev_semantic"].shape == (8, 256, 256)
     assert bev["bev_velocity"].shape == (2, 128, 128)
     assert bev["voxel_occ"].shape == (8, 128, 128)
     assert bev["bev_semantic"][0].sum() > 0  # vehicle
     assert bev["bev_semantic"][1].sum() > 0  # pedestrian
     assert bev["bev_semantic"][3].sum() > 0  # drivable corridor
     assert bev["bev_semantic"][4].sum() > 0  # construction zone
+    assert bev["bev_semantic"][5].sum() > 0  # dashed lane
+    assert bev["bev_semantic"][6].sum() > 0  # solid lane
+    assert bev["bev_semantic"][7].sum() > 0  # crosswalk
 
 
 def test_nuscenes_adapter_mock(tmp_path: Path) -> None:
@@ -186,7 +195,7 @@ def test_synthetic_pseudo_orbital_and_datasets() -> None:
     p_item = p_ds[0]
     assert p_item["images"].shape == (4, 6, 3, 288, 512)
     assert p_item["front_rgb_hr"].shape == (3, 576, 1024)
-    assert p_item["bev_semantic"].shape == (5, 256, 256)
+    assert p_item["bev_semantic"].shape == (8, 256, 256)
     assert p_item["bev_velocity"].shape == (2, 128, 128)
     assert p_item["voxel_occ"].shape == (8, 128, 128)
     assert p_item["hazard_flags"].shape == (2,)

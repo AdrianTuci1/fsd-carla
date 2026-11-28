@@ -311,6 +311,7 @@ def run_ppo_training(
                         float(perc["tl_dist"][0, 0].float().cpu().item()),
                         torch.softmax(perc["sign_logits"][0].float(), dim=-1).cpu().numpy(),
                         float(perc["sign_dist"][0, 0].float().cpu().item()),
+                        voxel_occ_probs=torch.sigmoid(perc["voxel_occ_logits"][0].float()).cpu().numpy(),
                     )
                     rl_tgt_spd = safe.target_speed
                     rl_stop_p = safe.stop_prob

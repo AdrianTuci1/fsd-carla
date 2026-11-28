@@ -27,7 +27,7 @@ def test_engine_xai_and_replay_backend() -> None:
     )
     assert ctrl["waypoints"].shape == (8, 2)
     assert -1.0 <= ctrl["steer"] <= 1.0
-    assert ctrl["bev_semantic_probs"].shape == (5, 256, 256)
+    assert ctrl["bev_semantic_probs"].shape == (8, 256, 256)
     assert ctrl["voxel_occ_probs"].shape == (8, 128, 128)
     assert ctrl["tl_state"] in ("NONE", "GREEN", "YELLOW", "RED")
     assert ctrl["sign_state"] in ("NONE", "STOP", "CONSTRUCTION", "SPEED_LIMIT", "YIELD")
@@ -77,7 +77,7 @@ def test_render_cockpit_frame_shape() -> None:
     hd = render_cockpit_frame(
         frame=frame,
         rgb_6cam=frame.rgb_6cam,
-        pred_sem_probs=np.zeros((5, 256, 256), dtype=np.float32),
+        pred_sem_probs=np.zeros((8, 256, 256), dtype=np.float32),
         pred_waypoints=frame.expert_waypoints,
         raw_target_speed=5.5,
         tl_probs=np.array([0.1, 0.1, 0.1, 0.7], dtype=np.float32),
@@ -91,6 +91,7 @@ def test_render_cockpit_frame_shape() -> None:
         total_s=60.0,
         sign_probs=np.array([0.1, 0.7, 0.1, 0.05, 0.05], dtype=np.float32),
         sign_dist_m=11.0,
+        pred_vox_probs=np.ones((8, 128, 128), dtype=np.float32) * 0.6,
     )
     assert hd.shape == (1080, 1920, 3)
     assert hd.dtype == np.uint8

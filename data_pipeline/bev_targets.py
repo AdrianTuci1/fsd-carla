@@ -11,6 +11,7 @@ import numpy as np
 from models.geometry import (
     BEV_GRID_SIZE,
     BEV_OUT_SIZE,
+    BEV_SEM_CHANNELS,
     BEV_X_RANGE,
     BEV_Y_RANGE,
     BEV_Z_RANGE,
@@ -56,25 +57,66 @@ def rasterize_bev_targets(
     x_range: tuple[float, float] = BEV_X_RANGE,
     y_range: tuple[float, float] = BEV_Y_RANGE,
     z_range: tuple[float, float] = BEV_Z_RANGE,
+    map_bev: dict | None = None,
+    sem_channels: int = BEV_SEM_CHANNELS,
 ) -> dict[str, np.ndarray]:
-    """Rasterize 256x256 5-ch BEV semantics, 128x128 velocity, and 128x128x8 3D voxel occupancy.
+    """Rasterize 256x256 8-ch BEV semantics, 128x128 velocity, and 128x128x8 3D voxel occupancy.
 
-    Returns dict with:
-        bev_semantic: [5, sem_size, sem_size] float32 (vehicle, pedestrian, obstacle, drivable, construction)
-        bev_velocity: [2, vel_size, vel_size] float32 (vx, vy in m/s)
-        bev_vel_mask: [1, vel_size, vel_size] float32
-        voxel_occ: [voxel_z_bins, vel_size, vel_size] float32 binary 3D occupancy
-        hazard_obstacle: float32 scalar
-        hazard_pedestrian: float32 scalar
+    Channels:
+        0=vehicle, 1=pedestrian, 2=obstacle, 3=drivable, 4=construction,
+        5=lane_dashed, 6=lane_solid, 7=crosswalk
     """
-    sem = np.zeros((5, sem_size, sem_size), dtype=np.float32)
+    sem = np.zeros((sem_channels, sem_size, sem_size), dtype=np.float32)
     vel = np.zeros((2, vel_size, vel_size), dtype=np.float32)
     vel_mask = np.zeros((1, vel_size, vel_size), dtype=np.float32)
     voxel_occ = np.zeros((voxel_z_bins, vel_size, vel_size), dtype=np.float32)
 
-    # Channel 3 (sem) & Z=0 ground surface (voxel_occ): Drivable corridor
+    # Channel 3 (sem) & Z=0 ground surface (voxel_occ): Drivable lanes + corridor
     corridor_sem = np.zeros((sem_size, sem_size), dtype=np.uint8)
     corridor_vox = np.zeros((vel_size, vel_size), dtype=np.uint8)
+    if map_bev:
+        d_segs = map_bev.get("drivable_lanes")
+        if d_segs is not None and len(d_segs) > 0:
+            for seg in d_segs:
+                p0 = ego_xy_to_bev_px(float(seg[0]), float(seg[1]), sem_size, x_range, y_range)
+                p1 = ego_xy_to_bev_px(float(seg[2]), float(seg[3]), sem_size, x_range, y_range)
+                lw = float(seg[4]) if len(seg) >= 5 else 3.5
+                th_s = max(4, round(lw * sem_size / 48.0))
+                cv2.line(corridor_sem, (int(round(p0[0])), int(round(p0[1]))), (int(round(p1[0])), int(round(p1[1]))), 1, thickness=th_s)
+                v0 = ego_xy_to_bev_px(float(seg[0]), float(seg[1]), vel_size, x_range, y_range)
+                v1 = ego_xy_to_bev_px(float(seg[2]), float(seg[3]), vel_size, x_range, y_range)
+                th_v = max(2, round(lw * vel_size / 48.0))
+                cv2.line(corridor_vox, (int(round(v0[0])), int(round(v0[1]))), (int(round(v1[0])), int(round(v1[1]))), 1, thickness=th_v)
+
+        if sem_channels >= 6 and map_bev.get("lane_dashed") is not None:
+            dash_m = np.zeros((sem_size, sem_size), dtype=np.uint8)
+            th_d = max(2, round(2 * sem_size / 256))
+            for seg in map_bev["lane_dashed"]:
+                p0 = ego_xy_to_bev_px(float(seg[0]), float(seg[1]), sem_size, x_range, y_range)
+                p1 = ego_xy_to_bev_px(float(seg[2]), float(seg[3]), sem_size, x_range, y_range)
+                cv2.line(dash_m, (int(round(p0[0])), int(round(p0[1]))), (int(round(p1[0])), int(round(p1[1]))), 1, thickness=th_d)
+            sem[5] = dash_m.astype(np.float32)
+
+        if sem_channels >= 7 and map_bev.get("lane_solid") is not None:
+            solid_m = np.zeros((sem_size, sem_size), dtype=np.uint8)
+            th_so = max(2, round(3 * sem_size / 256))
+            for seg in map_bev["lane_solid"]:
+                p0 = ego_xy_to_bev_px(float(seg[0]), float(seg[1]), sem_size, x_range, y_range)
+                p1 = ego_xy_to_bev_px(float(seg[2]), float(seg[3]), sem_size, x_range, y_range)
+                cv2.line(solid_m, (int(round(p0[0])), int(round(p0[1]))), (int(round(p1[0])), int(round(p1[1]))), 1, thickness=th_so)
+            sem[6] = solid_m.astype(np.float32)
+
+        if sem_channels >= 8 and map_bev.get("crosswalk_polys"):
+            cw_m = np.zeros((sem_size, sem_size), dtype=np.uint8)
+            for poly in map_bev["crosswalk_polys"]:
+                pts_px = np.array(
+                    [ego_xy_to_bev_px(float(p[0]), float(p[1]), sem_size, x_range, y_range) for p in poly],
+                    dtype=np.int32,
+                )
+                if len(pts_px) >= 3:
+                    cv2.fillPoly(cw_m, [pts_px], 1)
+            sem[7] = cw_m.astype(np.float32)
+
     thick_sem = max(4, round(12 * sem_size / 256))
     thick_vox = max(3, round(6 * vel_size / 128))
     for poly_pts in (route_waypoints, expert_waypoints):
@@ -116,8 +158,8 @@ def rasterize_bev_targets(
 
         if ag.category == "pedestrian" or (ag.category == "construction" and max(ag.length, ag.width) < 1.0):
             # Minimum pixel radius so small pedestrians & construction cones remain sharp on 256/128 grids
-            r_sem = max(2, round(4 * sem_size / 256))
-            r_vox = max(1, round(2 * vel_size / 128))
+            r_sem = max(3, round(5 * sem_size / 256))
+            r_vox = max(2, round(2.5 * vel_size / 128))
             cs, rs = ego_xy_to_bev_px(ag.x, ag.y, sem_size, x_range, y_range)
             cv_x, rv_y = ego_xy_to_bev_px(ag.x, ag.y, vel_size, x_range, y_range)
             cv2.circle(canvas_sem, (int(round(cs)), int(round(rs))), radius=r_sem, color=1, thickness=-1)

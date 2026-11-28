@@ -416,10 +416,14 @@ class CarlaClosedLoopEnv:
         self._sensors: list = []
         self._npc_vehicles: list = []
         self._npc_walkers: list = []
+        self._extra_obstacles: list = []
         self._walker_controllers: list = []
         self._cam_queues: list[queue.Queue] = []
         self._col_queue: queue.Queue = queue.Queue()
         self._lane_queue: queue.Queue = queue.Queue()
+
+        self._map_cache: dict | None = None
+        self._build_map_cache()
 
         self._route_world: np.ndarray = np.zeros((0, 3), dtype=np.float32)
         self._cum_dist: np.ndarray = np.zeros(1, dtype=np.float32)
@@ -431,6 +435,114 @@ class CarlaClosedLoopEnv:
         self._last_red_tl_id: int | None = None
         self._stop_cleared_ids: set[int] = set()
         self._stop_wait_ticks: dict[int, int] = {}
+
+    def _build_map_cache(self) -> None:
+        """Cache OpenDRIVE drivable lanes, dashed/solid boundaries & crosswalk polygons in world XY."""
+        drivable, dashed, solid = [], [], []
+        try:
+            wps = self.map.generate_waypoints(2.5)
+        except Exception:
+            wps = []
+        driving_type = getattr(getattr(self.carla, "LaneType", None), "Driving", None)
+        for wp in wps:
+            if driving_type is not None and wp.lane_type != driving_type:
+                continue
+            nxts = wp.next(2.5)
+            if not nxts:
+                continue
+            nwp = nxts[0]
+            l0, l1 = wp.transform.location, nwp.transform.location
+            w0 = float(getattr(wp, "lane_width", 3.5) or 3.5)
+            drivable.append((l0.x, l0.y, l1.x, l1.y, w0))
+
+            r0 = wp.transform.get_right_vector()
+            r1 = nwp.transform.get_right_vector()
+            hw0 = 0.5 * w0
+            hw1 = 0.5 * float(getattr(nwp, "lane_width", w0) or w0)
+            for side, m_attr in ((-1.0, "left_lane_marking"), (1.0, "right_lane_marking")):
+                m = getattr(wp, m_attr, None)
+                if m is None:
+                    continue
+                m_str = str(getattr(m, "type", "NONE")).lower()
+                if "none" in m_str:
+                    continue
+                sx0 = l0.x + side * r0.x * hw0
+                sy0 = l0.y + side * r0.y * hw0
+                sx1 = l1.x + side * r1.x * hw1
+                sy1 = l1.y + side * r1.y * hw1
+                if "solid" in m_str:
+                    solid.append((sx0, sy0, sx1, sy1))
+                else:
+                    dashed.append((sx0, sy0, sx1, sy1))
+
+        crosswalk_polys: list[np.ndarray] = []
+        try:
+            cw_locs = list(self.map.get_crosswalks())
+            cur_poly: list[tuple[float, float]] = []
+            for loc in cw_locs:
+                pt = (float(loc.x), float(loc.y))
+                if cur_poly and math.hypot(pt[0] - cur_poly[0][0], pt[1] - cur_poly[0][1]) < 0.2:
+                    if len(cur_poly) >= 3:
+                        crosswalk_polys.append(np.asarray(cur_poly, dtype=np.float32))
+                    cur_poly = []
+                else:
+                    cur_poly.append(pt)
+            if len(cur_poly) >= 3:
+                crosswalk_polys.append(np.asarray(cur_poly, dtype=np.float32))
+        except Exception:
+            crosswalk_polys = []
+
+        self._map_cache = {
+            "drivable": np.asarray(drivable, dtype=np.float32) if drivable else np.zeros((0, 5), dtype=np.float32),
+            "dashed": np.asarray(dashed, dtype=np.float32) if dashed else np.zeros((0, 4), dtype=np.float32),
+            "solid": np.asarray(solid, dtype=np.float32) if solid else np.zeros((0, 4), dtype=np.float32),
+            "crosswalks": crosswalk_polys,
+        }
+
+    def _extract_local_map_bev(self, ego_tf, tl_ego_xy: list[float] | None = None) -> dict:
+        """Project cached OpenDRIVE lanes & crosswalks within 56m into ISO ego XY frame."""
+        if self._map_cache is None:
+            return {}
+        ex, ey = float(ego_tf.location.x), float(ego_tf.location.y)
+        yaw_c = math.radians(ego_tf.rotation.yaw)
+        c, s = math.cos(yaw_c), math.sin(yaw_c)
+        r2 = 56.0 * 56.0
+
+        def _tx_segs(segs: np.ndarray, has_w: bool = False) -> np.ndarray:
+            if len(segs) == 0:
+                return segs
+            mx = 0.5 * (segs[:, 0] + segs[:, 2]) - ex
+            my = 0.5 * (segs[:, 1] + segs[:, 3]) - ey
+            keep = (mx * mx + my * my) <= r2
+            sub = segs[keep]
+            if len(sub) == 0:
+                return sub
+            dx0, dy0 = sub[:, 0] - ex, sub[:, 1] - ey
+            dx1, dy1 = sub[:, 2] - ex, sub[:, 3] - ey
+            out = np.empty_like(sub)
+            out[:, 0] = c * dx0 + s * dy0
+            out[:, 1] = s * dx0 - c * dy0
+            out[:, 2] = c * dx1 + s * dy1
+            out[:, 3] = s * dx1 - c * dy1
+            if has_w:
+                out[:, 4] = sub[:, 4]
+            return out
+
+        cw_local: list[np.ndarray] = []
+        for poly in self._map_cache["crosswalks"]:
+            dx = poly[:, 0] - ex
+            dy = poly[:, 1] - ey
+            if float((dx * dx + dy * dy).min()) <= r2:
+                local_p = np.stack([c * dx + s * dy, s * dx - c * dy], axis=-1).astype(np.float32)
+                cw_local.append(local_p)
+
+        return {
+            "drivable_lanes": _tx_segs(self._map_cache["drivable"], has_w=True),
+            "lane_dashed": _tx_segs(self._map_cache["dashed"], has_w=False),
+            "lane_solid": _tx_segs(self._map_cache["solid"], has_w=False),
+            "crosswalk_polys": cw_local,
+            "tl_ego_xy": np.asarray(tl_ego_xy, dtype=np.float32) if tl_ego_xy is not None else None,
+        }
 
     def _apply_sync_settings(self, sync: bool) -> None:
         settings = self.world.get_settings()
@@ -452,7 +564,7 @@ class CarlaClosedLoopEnv:
                 sensor.destroy()
             except Exception:
                 pass
-        for actor in self._npc_walkers + self._npc_vehicles:
+        for actor in self._npc_walkers + self._npc_vehicles + self._extra_obstacles:
             try:
                 actor.destroy()
             except Exception:
@@ -467,6 +579,7 @@ class CarlaClosedLoopEnv:
         self._sensors.clear()
         self._npc_walkers.clear()
         self._npc_vehicles.clear()
+        self._extra_obstacles.clear()
         self._ego = None
         self._cam_queues.clear()
         while not self._col_queue.empty():
@@ -603,6 +716,7 @@ class CarlaClosedLoopEnv:
                 self.world = self.client.load_world(matched)
                 self.map = self.world.get_map()
                 self._apply_sync_settings(True)
+                self._build_map_cache()
 
         weathers = [
             self.carla.WeatherParameters.ClearNoon,
@@ -719,11 +833,11 @@ class CarlaClosedLoopEnv:
         y_carla_ego = -s * dx + c * dy
         return float(x_carla_ego), float(-y_carla_ego)
 
-    def _collect_agents_and_controls(self, ego_tf, speed: float) -> tuple[list[AgentBox3D], int, float, int, float, bool, bool]:
+    def _collect_agents_and_controls(self, ego_tf, speed: float) -> tuple[list[AgentBox3D], int, float, int, float, bool, bool, bool, list[float] | None]:
         ego_loc = ego_tf.location
         agents: list[AgentBox3D] = []
 
-        for actor in self._npc_vehicles + self._npc_walkers:
+        for actor in self._npc_vehicles + self._npc_walkers + self._extra_obstacles:
             try:
                 atf = actor.get_transform()
                 if atf.location.distance(ego_loc) > 55.0:
@@ -735,7 +849,13 @@ class CarlaClosedLoopEnv:
                 # Transform world velocity into ISO ego frame
                 vx_e, vy_e = self._world_to_ego_xy(ego_loc.x + avel.x, ego_loc.y + avel.y, ego_tf)
                 bb = actor.bounding_box
-                cat = "pedestrian" if "walker" in actor.type_id else "vehicle"
+                tid_l = str(actor.type_id).lower()
+                if "walker" in tid_l:
+                    cat = "pedestrian"
+                elif "cone" in tid_l or "barrier" in tid_l or "warning" in tid_l or "static.prop" in tid_l:
+                    cat = "construction"
+                else:
+                    cat = "vehicle"
                 agents.append(
                     AgentBox3D(
                         category=cat,
@@ -757,6 +877,7 @@ class CarlaClosedLoopEnv:
         wp = self.map.get_waypoint(ego_loc, project_to_road=True)
         in_junction = bool(getattr(wp, "is_junction", False)) if wp is not None else False
         tl_state, tl_dist = 0, -1.0
+        tl_ego_xy: list[float] | None = None
         red_violation = False
         if in_junction:
             # Never stop mid-intersection once ego has crossed into the junction
@@ -778,9 +899,15 @@ class CarlaClosedLoopEnv:
                     except Exception:
                         stop_wps = []
                 if stop_wps:
-                    tl_dist = min(float(sw.transform.location.distance(ego_loc)) for sw in stop_wps)
+                    best_sw = min(stop_wps, key=lambda sw: sw.transform.location.distance(ego_loc))
+                    tl_dist = float(best_sw.transform.location.distance(ego_loc))
+                    tx, ty = self._world_to_ego_xy(best_sw.transform.location.x, best_sw.transform.location.y, ego_tf)
+                    tl_ego_xy = [tx, ty]
                 else:
-                    tl_dist = float(tl.get_transform().location.distance(ego_loc))
+                    tl_loc = tl.get_transform().location
+                    tl_dist = float(tl_loc.distance(ego_loc))
+                    tx, ty = self._world_to_ego_xy(tl_loc.x, tl_loc.y, ego_tf)
+                    tl_ego_xy = [tx, ty]
                 tid = int(tl.id)
                 if tl_state == 3 and speed > 1.2:
                     if self._last_red_tl_id != tid:
@@ -817,9 +944,15 @@ class CarlaClosedLoopEnv:
                     except Exception:
                         stop_wps = []
                 if stop_wps:
-                    tl_dist = min(float(sw.transform.location.distance(ego_loc)) for sw in stop_wps)
+                    best_sw = min(stop_wps, key=lambda sw: sw.transform.location.distance(ego_loc))
+                    tl_dist = float(best_sw.transform.location.distance(ego_loc))
+                    tx, ty = self._world_to_ego_xy(best_sw.transform.location.x, best_sw.transform.location.y, ego_tf)
+                    tl_ego_xy = [tx, ty]
                 else:
-                    tl_dist = float(tl.get_transform().location.distance(ego_loc))
+                    tl_loc = tl.get_transform().location
+                    tl_dist = float(tl_loc.distance(ego_loc))
+                    tx, ty = self._world_to_ego_xy(tl_loc.x, tl_loc.y, ego_tf)
+                    tl_ego_xy = [tx, ty]
 
         # Traffic signs (STOP / Speed Limit / Yield) + automated STOP violation check
         sign_state, sign_dist = 0, -1.0
@@ -852,7 +985,7 @@ class CarlaClosedLoopEnv:
                     sign_state = 4
                     sign_dist = float(lm.distance)
 
-        return agents, tl_state, tl_dist, sign_state, sign_dist, red_violation, stop_violation, in_junction
+        return agents, tl_state, tl_dist, sign_state, sign_dist, red_violation, stop_violation, in_junction, tl_ego_xy
 
     def _build_frame_and_metrics(
         self,
@@ -862,9 +995,10 @@ class CarlaClosedLoopEnv:
     ) -> tuple[FrameSample, StepMetrics]:
         ego_tf = self._ego.get_transform()
         T_world_from_ego, speed, _ = self._ego_pose_and_vel()
-        agents, tl_state, tl_dist, sign_state, sign_dist, red_viol, stop_viol, in_junction = (
+        agents, tl_state, tl_dist, sign_state, sign_dist, red_viol, stop_viol, in_junction, tl_ego_xy = (
             self._collect_agents_and_controls(ego_tf, speed)
         )
+        map_bev = self._extract_local_map_bev(ego_tf, tl_ego_xy=tl_ego_xy)
 
         # Project ego onto planned route to compute route progress & lateral error
         route_xy = self._route_world[:, :2]
@@ -966,7 +1100,7 @@ class CarlaClosedLoopEnv:
             termination_reason=term_reason,
         )
 
-        haz_obs = 1.0 if any(a.category == "vehicle" and 0.0 <= a.x <= 16.0 and abs(a.y) < 2.2 for a in agents) else 0.0
+        haz_obs = 1.0 if any(a.category in ("vehicle", "construction", "obstacle") and 0.0 <= a.x <= 16.0 and abs(a.y) < 2.2 for a in agents) else 0.0
         haz_ped = 1.0 if any(a.category == "pedestrian" and -1.0 <= a.x <= 18.0 and abs(a.y) < 3.5 for a in agents) else 0.0
 
         sample = FrameSample(
@@ -990,7 +1124,7 @@ class CarlaClosedLoopEnv:
             hazard_obstacle=haz_obs,
             hazard_pedestrian=haz_ped,
             nav_command=4,
-            metadata={"front_rgb_hr": front_hr, "metrics": metrics},
+            metadata={"front_rgb_hr": front_hr, "metrics": metrics, "map_bev": map_bev},
         )
         return sample, metrics
 

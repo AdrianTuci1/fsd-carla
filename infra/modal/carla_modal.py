@@ -297,3 +297,119 @@ def render_showcase_2m30s(ckpt_name: str = "policy_rl_ppo.pt", town: str = "Town
         )
     ckpt_vol.commit()
     return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100"],
+    cpu=12,
+    memory=49152,
+    secrets=[wandb_secret],
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 120,
+)
+def finetune_ue58_perception(
+    base_ckpt_name: str = "policy_best.pt",
+    output_ckpt_name: str = "policy_ue58_perc_v3.pt",
+    town: str = "Town10HD",
+    num_episodes: int = 28,
+    steps_per_ep: int = 240,
+    epochs: int = 8,
+    wandb_project: str = "fsd-carla",
+) -> dict:
+    """Stage A: collect UE 5.8 8-ch episodes; Stage B: close CARLA & train unfrozen Perception V3 BF16."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from sim.carla_env import CarlaServerProcess
+    from training.finetune_ue58_perception import collect_ue58_dataset, train_ue58_perception
+
+    ds_dir = "/tmp/ue58_dataset"
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        collect_info = collect_ue58_dataset(
+            output_dir=ds_dir,
+            town=town,
+            num_episodes=num_episodes,
+            steps_per_ep=steps_per_ep,
+            host="127.0.0.1",
+            port=2000,
+        )
+    print("UE5.8 COLLECTION DONE:", collect_info, flush=True)
+
+    res = train_ue58_perception(
+        dataset_dir=ds_dir,
+        base_ckpt=f"/checkpoints/policy/{base_ckpt_name}",
+        output_ckpt=f"/checkpoints/policy/{output_ckpt_name}",
+        metrics_out="/checkpoints/ue58_finetune/metrics.json",
+        epochs=epochs,
+        wandb_project=wandb_project,
+    )
+    ckpt_vol.commit()
+    print("UE5.8 PERCEPTION V3 COMPLETE:", res, flush=True)
+    return {"collection": collect_info, "training": res}
+
+
+@app.function(
+    image=carla_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=10,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 60,
+)
+def eval30_and_highlight_reel(
+    ckpt_name: str = "policy_ue58_perc_v3.pt",
+    town: str = "Town10HD",
+    num_routes: int = 30,
+    max_steps: int = 300,
+    graft_tl_from: str = "policy_best.pt",
+    output_tag: str = "carla_eval30_v3",
+) -> dict:
+    """Run vision-only multi-route UE 5.8 evaluation and build 2m30s highlight reel (<9.4MB)."""
+    import sys
+
+    import torch
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from eval.carla_eval30_highlight import evaluate_30routes_and_highlight_reel
+    from sim.carla_env import CarlaServerProcess
+
+    ckpt_path = Path(f"/checkpoints/policy/{ckpt_name}")
+    if not ckpt_path.is_file():
+        ckpt_path = Path("/checkpoints/policy/policy_best.pt")
+
+    # Optionally graft proven traffic-light & sign head from policy_best.pt while keeping UE 5.8 BEV/Voxel/Lanes
+    graft_path = Path(f"/checkpoints/policy/{graft_tl_from}") if graft_tl_from else None
+    if graft_path is not None and graft_path.is_file() and graft_path.name != ckpt_path.name:
+        base_blob = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        tl_blob = torch.load(graft_path, map_location="cpu", weights_only=True)
+        base_sd = base_blob["model"] if "model" in base_blob else base_blob
+        tl_sd = tl_blob["model"] if "model" in tl_blob else tl_blob
+        grafted = 0
+        for k, v in tl_sd.items():
+            if k.startswith("vector_space.tl_hazard_head."):
+                base_sd[k] = v
+                grafted += 1
+        merged_path = Path("/checkpoints/policy/policy_ue58_perc_v3_tl.pt")
+        if isinstance(base_blob, dict) and "model" in base_blob:
+            base_blob["model"] = base_sd
+            torch.save(base_blob, merged_path)
+        else:
+            torch.save(base_sd, merged_path)
+        print(f"[Merge V3+TL] Grafted {grafted} TL/Sign tensors from {graft_path} -> {merged_path}", flush=True)
+        ckpt_path = merged_path
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = evaluate_30routes_and_highlight_reel(
+            policy_ckpt=ckpt_path,
+            town=town,
+            num_routes=num_routes,
+            max_steps_per_route=max_steps,
+            host="127.0.0.1",
+            port=2000,
+            output_dir=f"/checkpoints/{output_tag}",
+        )
+    ckpt_vol.commit()
+    return res

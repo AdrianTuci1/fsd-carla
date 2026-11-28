@@ -19,7 +19,7 @@ from models.overlay_renderer import OverlayRenderer
 from models.pid_controller import PurePursuitPID
 from models.reality_view_dit import FrozenCausalVAE, RealityViewDiT
 from models.safety_shield import SafetyShield
-from models.vector_space import VectorSpaceEncoder
+from models.vector_space import VectorSpaceEncoder, expand_legacy_bev_state_dict
 
 _TL_STATES = ("NONE", "GREEN", "YELLOW", "RED")
 
@@ -140,6 +140,7 @@ class AutonomousDrivingEngine:
         if bb_s:
             self.backbone.load_state_dict(bb_s, strict=False)
         if vs_s:
+            vs_s = expand_legacy_bev_state_dict(vs_s)
             self.vector_space.load_state_dict(vs_s, strict=False)
         if dp_s:
             self.policy.load_state_dict(dp_s, strict=False)
@@ -246,6 +247,7 @@ class AutonomousDrivingEngine:
             tl_dist_m=tl_dist_m,
             sign_probs=sign_probs,
             sign_dist_m=sign_dist_m,
+            voxel_occ_probs=vox_probs,
         )
         tgt_speed = safe.target_speed
         stop_prob = safe.stop_prob

@@ -1,8 +1,8 @@
 # FSD-CARLA: Vision-Only Autonomous Driving & Interactive 360° Reality View
 
-https://github.com/user-attachments/assets/2451e694-4f89-4cd3-88fe-6921cfe8c400
+https://github.com/user-attachments/assets/e41d6f17-a1cb-4d0e-b34f-4ba4a029e5bf
 
-> **Live CARLA 1.0 (Unreal Engine 5.8) Decision Cockpit Showcase (2m 30s / 150.0s, 720p H.264 — 6.24 MB)** ([backup MP4](assets/fsd_carla_ue58_showcase.mp4) · [poster](assets/fsd_carla_ue58_showcase_poster.png)): 6 live UE 5.8 closed-loop chapters in `Town10HD` — **1. Heavy Traffic**, **2. Heavy Rain**, **3. Pedestrian Crosswalk Stop & Go**, **4. Construction Work-Zone & Cones**, **5. Dynamic Overtaking**, **6. Autonomous Reverse Parking (`GEAR: R`)** — showing 6 synchronized RGB cameras + 2.5× front zoom, 1:1 metric HD Bird's-Eye View (`48m × 64m`), PurePursuit steering wheel gauge, pedal bars, and Safety Shield telemetry.
+> **Live CARLA 1.0 (Unreal Engine 5.8) Perception V3 Vision-Only Highlight Reel (2m 30s / 150.0s, 720p H.264 — 7.17 MB)** ([backup MP4](assets/fsd_carla_ue58_showcase.mp4) · [poster](assets/fsd_carla_ue58_showcase_poster.png)): Strict vision-only closed-loop rollout in `Town10HD` (`42.0 FPS`, `30.33` driving score across 12 diverse routes, up to `90.4%` route completion / `404.7 m` in HardRainSunset) powered by **unfrozen UE 5.8 8-channel BEV + 3D Voxel fine-tuning**, **voxel-confirmed SafetyShield** (`Z > 0.5 m` cluster filter + `±2.0 m` crosswalk corridor), **crisp ridge-NMS dashed/solid lanes + zebra crosswalks**, and **illuminated BEV traffic-light stop bars** across Heavy Rain, Dense Traffic, Pedestrian Crosswalks, Work-Zones & Intersections.
 
 End-to-end modular vision-only autonomous driving system combining **closed-loop control (24+ FPS)** from 6 synchronized RGB cameras, an interactive **360° Reality View** generated in 8-frame chunks (`~150–200 ms` distilled), and a **sub-millisecond deterministic geometric overlay** (predicted trajectory ribbon, directional chevrons, and 3D ego car with steered front wheels & brake lights).
 

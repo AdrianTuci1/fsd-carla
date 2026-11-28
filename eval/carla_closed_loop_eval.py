@@ -142,6 +142,7 @@ def evaluate_closed_loop_carla(
                         front_rgb_hr=front_hr,
                         sign_probs=ctrl["sign_probs"],
                         sign_dist_m=ctrl["sign_dist_m"],
+                        pred_vox_probs=ctrl.get("voxel_occ_probs"),
                     )
                     # Live CARLA status ribbon overlay
                     badge = (
