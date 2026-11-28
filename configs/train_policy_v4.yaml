@@ -66,13 +66,14 @@ pid_controller:
   stop_prob_thresh: 0.55
 
 training:
-  epochs: 20
-  batch_size: 8
-  grad_accum_steps: 2
+  epochs: 16
+  batch_size: 16
+  grad_accum_steps: 1
+  train_window_size: 2
   num_workers: 6
-  prefetch_factor: 2
+  prefetch_factor: 3
   precision: bf16
-  lr: 3.0e-4
+  lr: 4.0e-4
   backbone_lr_scale: 0.15
   weight_decay: 1.0e-2
   warmup_steps: 400

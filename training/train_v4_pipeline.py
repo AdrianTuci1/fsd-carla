@@ -468,32 +468,42 @@ def train_v4_perception(
     val_shards = [s for i, s in enumerate(shards) if i % 8 == 7]
 
     calibs, _ = load_sensor_rig(sensors_yaml, preset="bench2drive_6cam")
-    win_t = int(cfg["vector_space"]["temporal_frames"])
+    win_t = int(tr.get("train_window_size", cfg["vector_space"]["temporal_frames"]))
     stride = int(bb.get("fpn_stride", 4))
     feat_hw = (288 // stride, 512 // stride) if bb["name"] == "convnext_tiny" else (20, 36)
 
     train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
     val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=8)
 
+    nw = int(tr.get("num_workers", 6))
+    pf = int(tr.get("prefetch_factor", 3))
     train_loader = DataLoader(
         train_ds,
         batch_size=int(tr["batch_size"]),
         sampler=GroupedShardSampler(train_ds, group_size=4, shuffle=True),
-        num_workers=2,
+        num_workers=nw,
         pin_memory=True,
+        persistent_workers=(nw > 0),
+        prefetch_factor=(pf if nw > 0 else None),
         worker_init_fn=_worker_init_fn,
     )
+    val_nw = min(4, nw)
     val_loader = DataLoader(
         val_ds,
         batch_size=int(tr["batch_size"]),
         shuffle=False,
-        num_workers=2,
+        num_workers=val_nw,
         pin_memory=True,
+        persistent_workers=(val_nw > 0),
+        prefetch_factor=(2 if val_nw > 0 else None),
         worker_init_fn=_worker_init_fn,
     )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
+    if use_amp:
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
     model = PolicySystem(cfg, pretrained_backbone=True).to(device)
@@ -576,6 +586,11 @@ def train_v4_perception(
 
             loss_sum += float(loss.item())
             n_steps += 1
+            if (s_i + 1) % 150 == 0 or (s_i + 1) == len(train_loader):
+                print(
+                    f"[V4 Ep {epoch}/{epochs} | {s_i + 1}/{len(train_loader)}] loss={loss_sum / max(1, n_steps):.4f} elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
 
         val_m = evaluate_v4_perception(model, val_loader, device)
         row = {"epoch": epoch, "train_loss": round(loss_sum / max(1, n_steps), 4), "sec": round(time.perf_counter() - t0, 1), **val_m}
