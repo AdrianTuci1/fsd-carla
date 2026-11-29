@@ -13,7 +13,7 @@ vector_space:
   num_queries: 64
   d_model: 256
   in_feat_dim: 128
-  lift_channels: 48
+  lift_channels: 32
   use_depth_lifting: true      # BEVDepth distribution lifting supervised by CARLA depth
   n_layers: 3
   n_heads: 8
@@ -31,18 +31,18 @@ vector_space:
 
 perception_heads:
   loss_weights:
-    bev_occ: 2.0
+    bev_occ: 4.5
     bev_vel: 0.5
-    voxel_occ: 1.0
-    tl_ce: 2.2
+    voxel_occ: 1.2
+    tl_ce: 2.5
     tl_dist: 0.25
-    sign_ce: 1.2
-    sign_dist: 0.20
+    sign_ce: 0.3
+    sign_dist: 0.15
     hazard_bce: 1.0
-    depth_ce: 0.65
-    tl_2d_hm: 1.8
-    ped_2d_hm: 1.2
-    sem_pos_weights: [5.0, 12.0, 10.0, 1.5, 14.0, 8.0, 8.0, 10.0]
+    depth_ce: 0.35
+    tl_2d_hm: 1.0
+    ped_2d_hm: 0.8
+    sem_pos_weights: [14.0, 28.0, 20.0, 1.5, 22.0, 14.0, 10.0, 16.0]
 
 decision_policy:
   mode: transformer
@@ -66,17 +66,17 @@ pid_controller:
   stop_prob_thresh: 0.55
 
 training:
-  epochs: 16
+  epochs: 12
   batch_size: 24
   grad_accum_steps: 1
   train_window_size: 2
-  num_workers: 5
+  num_workers: 6
   prefetch_factor: 2
   precision: bf16
-  lr: 5.0e-4
-  backbone_lr_scale: 0.15
+  lr: 3.0e-4
+  backbone_lr_scale: 0.20
   weight_decay: 1.0e-2
-  warmup_steps: 400
+  warmup_steps: 300
   grad_clip_norm: 1.0
   val_every_epochs: 1
   save_every_epochs: 2

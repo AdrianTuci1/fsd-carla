@@ -445,6 +445,204 @@ class GroupedShardSampler(Sampler[int]):
         return len(self.dataset)
 
 
+def build_mmap_cache(shard_paths: list[Path], cache_dir: str | Path) -> dict:
+    """Unpack compressed .npz shards once into bit-packed .npy + flat JPEG .bin files for 100% i.i.d. mmap loading."""
+    cdir = Path(cache_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    sentinel = cdir / "_COMPLETE"
+    meta_path = cdir / "meta.json"
+    shard_names = [p.name for p in shard_paths]
+    if sentinel.is_file() and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if meta.get("shard_names") == shard_names:
+            return meta
+
+    t0 = time.perf_counter()
+    episodes: list[dict] = []
+    total_rows = 0
+    for sp in shard_paths:
+        with np.load(sp, allow_pickle=True) as blob:
+            n = int(blob["ego_speeds"].shape[0])
+        if n > 0:
+            episodes.append({"name": sp.name, "path": str(sp), "start": total_rows, "n": n})
+            total_rows += n
+    if total_rows == 0:
+        raise RuntimeError("No frames found across shards for mmap cache")
+
+    specs = {
+        "depths_low": (np.float16, (total_rows, 6, 72, 128)),
+        "ego_poses": (np.float32, (total_rows, 4, 4)),
+        "ego_speeds": (np.float32, (total_rows,)),
+        "routes": (np.float32, (total_rows, 10, 2)),
+        "expert_wps": (np.float32, (total_rows, 8, 2)),
+        "tgt_speeds": (np.float32, (total_rows,)),
+        "stop_flags": (np.float32, (total_rows,)),
+        "bev_sems_bits": (np.uint8, (total_rows, 8, 256, 32)),
+        "bev_vels": (np.float16, (total_rows, 2, 128, 128)),
+        "bev_masks_bits": (np.uint8, (total_rows, 1, 128, 16)),
+        "vox_occs_bits": (np.uint8, (total_rows, 8, 128, 16)),
+        "tl_states": (np.int64, (total_rows,)),
+        "tl_dists": (np.float32, (total_rows,)),
+        "sign_states": (np.int64, (total_rows,)),
+        "sign_dists": (np.float32, (total_rows,)),
+        "haz_flags": (np.float32, (total_rows, 2)),
+        "tl_hms": (np.uint8, (total_rows, 3, 24, 64)),
+        "ped_hms": (np.uint8, (total_rows, 1, 24, 64)),
+        "cam_offsets": (np.uint64, (total_rows, 6, 2)),
+        "hr_offsets": (np.uint64, (total_rows, 2)),
+    }
+    mmaps = {k: np.lib.format.open_memmap(cdir / f"{k}.npy", mode="w+", dtype=dt, shape=sh) for k, (dt, sh) in specs.items()}
+
+    cam_off = 0
+    hr_off = 0
+    with open(cdir / "cam_jpgs.bin", "wb") as f_cam, open(cdir / "hr_jpgs.bin", "wb") as f_hr:
+        for ep in episodes:
+            s, n = ep["start"], ep["n"]
+            e = s + n
+            with np.load(ep["path"], allow_pickle=True) as blob:
+                mmaps["depths_low"][s:e] = blob["depths_low"].astype(np.float16)
+                mmaps["ego_poses"][s:e] = blob["ego_poses"].astype(np.float32)
+                mmaps["ego_speeds"][s:e] = blob["ego_speeds"].astype(np.float32)
+                mmaps["routes"][s:e] = blob["routes"].astype(np.float32)
+                mmaps["expert_wps"][s:e] = blob["expert_wps"].astype(np.float32)
+                mmaps["tgt_speeds"][s:e] = blob["tgt_speeds"].astype(np.float32)
+                mmaps["stop_flags"][s:e] = blob["stop_flags"].astype(np.float32)
+                mmaps["bev_sems_bits"][s:e] = np.packbits(blob["bev_sems"] > 127, axis=-1)
+                mmaps["bev_vels"][s:e] = blob["bev_vels"].astype(np.float16)
+                mmaps["bev_masks_bits"][s:e] = np.packbits(blob["bev_masks"] > 0, axis=-1)
+                mmaps["vox_occs_bits"][s:e] = np.packbits(blob["vox_occs"] > 0, axis=-1)
+                mmaps["tl_states"][s:e] = blob["tl_states"].astype(np.int64)
+                mmaps["tl_dists"][s:e] = blob["tl_dists"].astype(np.float32)
+                mmaps["sign_states"][s:e] = blob["sign_states"].astype(np.int64)
+                mmaps["sign_dists"][s:e] = blob["sign_dists"].astype(np.float32)
+                mmaps["haz_flags"][s:e] = blob["haz_flags"].astype(np.float32)
+                mmaps["tl_hms"][s:e] = blob["tl_hms"].astype(np.uint8)
+                mmaps["ped_hms"][s:e] = blob["ped_hms"].astype(np.uint8)
+                cam_arr = blob["cam_jpgs"]
+                hr_arr = blob["hr_jpgs"]
+                for fi in range(n):
+                    for ci in range(6):
+                        raw = bytes(cam_arr[fi, ci])
+                        ln = len(raw)
+                        f_cam.write(raw)
+                        mmaps["cam_offsets"][s + fi, ci] = (cam_off, ln)
+                        cam_off += ln
+                    hraw = bytes(hr_arr[fi])
+                    hln = len(hraw)
+                    f_hr.write(hraw)
+                    mmaps["hr_offsets"][s + fi] = (hr_off, hln)
+                    hr_off += hln
+
+    for arr in mmaps.values():
+        arr.flush()
+    meta = {
+        "total_rows": total_rows,
+        "shard_names": shard_names,
+        "episodes": [{"name": ep["name"], "start": ep["start"], "n": ep["n"]} for ep in episodes],
+    }
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    sentinel.write_text("ok", encoding="utf-8")
+    print(f"[MmapCache] Built {total_rows} frames across {len(episodes)} shards in {time.perf_counter() - t0:.1f}s -> {cdir}", flush=True)
+    return meta
+
+
+class MmapV4Dataset(Dataset):
+    """Zero-zlib, <1.5GB RAM mmap V4 dataset supporting 100% global i.i.d. shuffle=True."""
+
+    def __init__(
+        self,
+        cache_dir: str | Path,
+        shard_names: set[str],
+        calibs: list[CameraCalibration],
+        window_size: int = 2,
+        feat_hw: tuple[int, int] = (72, 128),
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.window_size = window_size
+        self.static_rays = compute_static_camera_rays(calibs, feat_hw[0], feat_hw[1])
+        meta = json.loads((self.cache_dir / "meta.json").read_text(encoding="utf-8"))
+        self.indices: list[int] = []
+        for ep in meta["episodes"]:
+            if ep["name"] not in shard_names:
+                continue
+            for offset in range(window_size - 1, int(ep["n"])):
+                self.indices.append(int(ep["start"]) + offset)
+        self._arrays: dict[str, np.ndarray] | None = None
+        self._cam_fp = None
+        self._hr_fp = None
+
+    def _ensure_open(self) -> None:
+        if self._arrays is not None:
+            return
+        keys = (
+            "depths_low", "ego_poses", "ego_speeds", "routes", "expert_wps",
+            "tgt_speeds", "stop_flags", "bev_sems_bits", "bev_vels",
+            "bev_masks_bits", "vox_occs_bits", "tl_states", "tl_dists",
+            "sign_states", "sign_dists", "haz_flags", "tl_hms", "ped_hms",
+            "cam_offsets", "hr_offsets",
+        )
+        self._arrays = {k: np.load(self.cache_dir / f"{k}.npy", mmap_mode="r") for k in keys}
+        self._cam_fp = open(self.cache_dir / "cam_jpgs.bin", "rb")
+        self._hr_fp = open(self.cache_dir / "hr_jpgs.bin", "rb")
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
+        self._ensure_open()
+        a = self._arrays
+        end_row = self.indices[idx]
+        start_row = end_row - self.window_size + 1
+
+        imgs = []
+        rel_poses = [np.eye(4, dtype=np.float32)]
+        poses = np.array(a["ego_poses"][start_row : end_row + 1], dtype=np.float32)
+        for ti, r in enumerate(range(start_row, end_row + 1)):
+            cams = []
+            for ci in range(6):
+                off, ln = int(a["cam_offsets"][r, ci, 0]), int(a["cam_offsets"][r, ci, 1])
+                self._cam_fp.seek(off)
+                cams.append(_decode_jpg_rgb(self._cam_fp.read(ln)))
+            imgs.append(np.stack(cams, axis=0))
+            if ti > 0:
+                rel_poses.append(relative_pose_se3(poses[ti - 1], poses[ti]))
+
+        hoff, hln = int(a["hr_offsets"][end_row, 0]), int(a["hr_offsets"][end_row, 1])
+        self._hr_fp.seek(hoff)
+        front_hr_t = torch.from_numpy(_decode_jpg_rgb(self._hr_fp.read(hln))).permute(2, 0, 1).float() / 255.0
+        imgs_t = torch.from_numpy(np.stack(imgs, axis=0)).permute(0, 1, 4, 2, 3).float() / 255.0
+        route = np.array(a["routes"][end_row], dtype=np.float32)
+
+        bev_sem = np.unpackbits(a["bev_sems_bits"][end_row], axis=-1)[..., :256].astype(np.float32)
+        bev_mask = np.unpackbits(a["bev_masks_bits"][end_row], axis=-1)[..., :128].astype(np.float32)
+        vox_occ = np.unpackbits(a["vox_occs_bits"][end_row], axis=-1)[..., :128].astype(np.float32)
+
+        return {
+            "images": imgs_t,
+            "front_rgb_hr": front_hr_t,
+            "depth_6cam_low": torch.from_numpy(np.array(a["depths_low"][end_row], dtype=np.float32)),
+            "rel_poses": torch.from_numpy(np.stack(rel_poses, axis=0)),
+            "static_rays": self.static_rays,
+            "route_waypoints": torch.from_numpy(route).float(),
+            "ego_speed": torch.tensor([float(a["ego_speeds"][end_row])], dtype=torch.float32),
+            "expert_waypoints": torch.from_numpy(np.array(a["expert_wps"][end_row], dtype=np.float32)).float(),
+            "target_speed": torch.tensor([float(a["tgt_speeds"][end_row])], dtype=torch.float32),
+            "stop_flag": torch.tensor([float(a["stop_flags"][end_row])], dtype=torch.float32),
+            "bev_semantic": torch.from_numpy(bev_sem),
+            "bev_velocity": torch.from_numpy(np.array(a["bev_vels"][end_row], dtype=np.float32)),
+            "bev_vel_mask": torch.from_numpy(bev_mask),
+            "voxel_occ": torch.from_numpy(vox_occ),
+            "nav_map": torch.from_numpy(rasterize_nav_map(route)).float(),
+            "traffic_light_state": torch.tensor(int(a["tl_states"][end_row]), dtype=torch.long),
+            "traffic_light_dist": torch.tensor([float(a["tl_dists"][end_row])], dtype=torch.float32),
+            "sign_state": torch.tensor(int(a["sign_states"][end_row]), dtype=torch.long),
+            "sign_dist": torch.tensor([float(a["sign_dists"][end_row])], dtype=torch.float32),
+            "hazard_flags": torch.from_numpy(np.array(a["haz_flags"][end_row], dtype=np.float32)).float(),
+            "tl_2d_hm": torch.from_numpy(np.array(a["tl_hms"][end_row], dtype=np.float32)) / 255.0,
+            "ped_2d_hm": torch.from_numpy(np.array(a["ped_hms"][end_row], dtype=np.float32)) / 255.0,
+        }
+
+
 def train_v4_perception(
     dataset_dir: str | Path,
     output_ckpt: str | Path,
@@ -452,6 +650,8 @@ def train_v4_perception(
     config_path: str | Path = "configs/train_policy_v4.yaml",
     sensors_yaml: str | Path = "configs/sensors.yaml",
     wandb_project: str | None = "fsd-carla",
+    mmap_cache_dir: str | Path | None = None,
+    warm_start_ckpt: str | Path | None = None,
 ) -> dict:
     """Train V4 Stride-4 FPN + BEVDepth + 2D Spatial TL/Ped Heatmaps on UE 5.8 dataset."""
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -472,15 +672,25 @@ def train_v4_perception(
     stride = int(bb.get("fpn_stride", 4))
     feat_hw = (288 // stride, 512 // stride) if bb["name"] == "convnext_tiny" else (20, 36)
 
-    train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
-    val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
+    if mmap_cache_dir:
+        build_mmap_cache(shards, mmap_cache_dir)
+        train_ds: Dataset = MmapV4Dataset(mmap_cache_dir, {s.name for s in train_shards}, calibs, window_size=win_t, feat_hw=feat_hw)
+        val_ds: Dataset = MmapV4Dataset(mmap_cache_dir, {s.name for s in val_shards}, calibs, window_size=win_t, feat_hw=feat_hw)
+        train_sampler = None
+        train_shuffle = True
+    else:
+        train_ds = UE58V4Dataset(train_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
+        val_ds = UE58V4Dataset(val_shards, calibs, window_size=win_t, feat_hw=feat_hw, max_cache_shards=2)
+        train_sampler = GroupedShardSampler(train_ds, group_size=2, shuffle=True)
+        train_shuffle = False
 
-    nw = int(tr.get("num_workers", 5))
+    nw = int(tr.get("num_workers", 6))
     pf = int(tr.get("prefetch_factor", 2))
     train_loader = DataLoader(
         train_ds,
         batch_size=int(tr["batch_size"]),
-        sampler=GroupedShardSampler(train_ds, group_size=2, shuffle=True),
+        sampler=train_sampler,
+        shuffle=train_shuffle,
         num_workers=nw,
         pin_memory=True,
         persistent_workers=(nw > 0),
@@ -507,6 +717,14 @@ def train_v4_perception(
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
     model = PolicySystem(cfg, pretrained_backbone=True).to(device)
+    if warm_start_ckpt and Path(warm_start_ckpt).is_file():
+        blob = torch.load(warm_start_ckpt, map_location="cpu", weights_only=True)
+        src_sd = blob["model"] if isinstance(blob, dict) and "model" in blob else blob
+        dst_sd = model.state_dict()
+        matched = {k: v for k, v in src_sd.items() if k in dst_sd and dst_sd[k].shape == v.shape}
+        model.load_state_dict(matched, strict=False)
+        print(f"[WarmStart] Loaded {len(matched)}/{len(dst_sd)} shape-matching tensors from {warm_start_ckpt}", flush=True)
+
     model.vector_space.requires_grad_(True)
     model.policy.requires_grad_(True)
     bb_params = [p for p in model.backbone.parameters() if p.requires_grad]
@@ -516,14 +734,17 @@ def train_v4_perception(
         [
             {"params": model.vector_space.parameters(), "lr": base_lr},
             {"params": model.policy.parameters(), "lr": base_lr * 0.8},
-            {"params": bb_params, "lr": base_lr * float(tr.get("backbone_lr_scale", 0.15))},
+            {"params": bb_params, "lr": base_lr * float(tr.get("backbone_lr_scale", 0.20))},
         ],
         weight_decay=float(tr.get("weight_decay", 1e-2)),
     )
     epochs = int(tr["epochs"])
-    grad_accum = max(1, int(tr.get("grad_accum_steps", 2)))
-    total_steps = max(1, (epochs * len(train_loader)) // grad_accum)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps, eta_min=1e-6)
+    grad_accum = max(1, int(tr.get("grad_accum_steps", 1)))
+    total_steps = max(2, (epochs * len(train_loader)) // grad_accum)
+    warmup_steps = min(int(tr.get("warmup_steps", 300)), max(1, total_steps // 4))
+    sched_warm = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=0.1, total_iters=warmup_steps)
+    sched_cos = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, total_steps - warmup_steps), eta_min=1e-6)
+    scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, schedulers=[sched_warm, sched_cos], milestones=[warmup_steps])
 
     if wandb_project:
         import wandb
@@ -541,6 +762,7 @@ def train_v4_perception(
         t0 = time.perf_counter()
         model.train()
         loss_sum = 0.0
+        comp_sums = {"bev": 0.0, "vox": 0.0, "tl": 0.0, "d": 0.0}
         n_steps = 0
         optimizer.zero_grad(set_to_none=True)
 
@@ -572,7 +794,7 @@ def train_v4_perception(
                 front_in = (front_hr * gain).clamp(0.0, 1.0)
                 vs_tokens = model.vector_space(feats_seq, rays, rel_poses_step=rel_poses, nav_map=nav_map)
                 perc_out = model.vector_space.predict_perception(vs_tokens, front_cam_feats=feats_seq[:, -1, 0], front_rgb=front_in)
-                perc_loss, _ = model.vector_space.compute_perception_loss(perc_out, batch, loss_weights=perc_w)
+                perc_loss, pm = model.vector_space.compute_perception_loss(perc_out, batch, loss_weights=perc_w)
                 pol_ctx = torch.cat([vs_tokens, perc_out["semantic_tokens"]], dim=1)
                 pol_loss, _ = model.policy.compute_loss(pol_ctx, route, speed, gt_wp, gt_spd, gt_stop)
                 loss = perc_loss + 0.65 * pol_loss
@@ -585,15 +807,32 @@ def train_v4_perception(
                 optimizer.zero_grad(set_to_none=True)
 
             loss_sum += float(loss.item())
+            comp_sums["bev"] += float(pm["loss_bev_occ"])
+            comp_sums["vox"] += float(pm["loss_voxel_occ"])
+            comp_sums["tl"] += float(pm["loss_tl"])
+            comp_sums["d"] += float(pm["loss_depth"])
             n_steps += 1
             if (s_i + 1) % 100 == 0 or (s_i + 1) == len(train_loader):
+                d_n = max(1, n_steps)
                 print(
-                    f"[V4 Ep {epoch}/{epochs} | {s_i + 1}/{len(train_loader)}] loss={loss_sum / max(1, n_steps):.4f} elapsed={time.perf_counter() - t0:.1f}s",
+                    f"[V4 Ep {epoch}/{epochs} | {s_i + 1}/{len(train_loader)}] loss={loss_sum / d_n:.4f} "
+                    f"(bev={comp_sums['bev'] / d_n:.3f} vox={comp_sums['vox'] / d_n:.3f} tl={comp_sums['tl'] / d_n:.3f} d={comp_sums['d'] / d_n:.3f}) "
+                    f"elapsed={time.perf_counter() - t0:.1f}s",
                     flush=True,
                 )
 
         val_m = evaluate_v4_perception(model, val_loader, device)
-        row = {"epoch": epoch, "train_loss": round(loss_sum / max(1, n_steps), 4), "sec": round(time.perf_counter() - t0, 1), **val_m}
+        d_n = max(1, n_steps)
+        row = {
+            "epoch": epoch,
+            "train_loss": round(loss_sum / d_n, 4),
+            "loss_bev": round(comp_sums["bev"] / d_n, 4),
+            "loss_vox": round(comp_sums["vox"] / d_n, 4),
+            "loss_tl": round(comp_sums["tl"] / d_n, 4),
+            "loss_depth": round(comp_sums["d"] / d_n, 4),
+            "sec": round(time.perf_counter() - t0, 1),
+            **val_m,
+        }
         history.append(row)
         print(f"[V4 Perc Ep {epoch}/{epochs}] {row}", flush=True)
         if wandb_project:
@@ -870,6 +1109,8 @@ def main() -> None:
     parser.add_argument("--out-dir", default="/workspace/v4_outputs")
     parser.add_argument("--config", default="configs/train_policy_v4.yaml")
     parser.add_argument("--episodes", type=int, default=150)
+    parser.add_argument("--warm-start", default="")
+    parser.add_argument("--mmap-dir", default="/tmp/v4_mmap")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -885,7 +1126,14 @@ def main() -> None:
         print("V4 COLLECT DONE:", c_info, flush=True)
 
     if args.stage in ("all", "train_perc"):
-        t_info = train_v4_perception(args.dataset_dir, perc_ckpt, out_dir / "v4_perception_metrics.json", config_path=args.config)
+        t_info = train_v4_perception(
+            args.dataset_dir,
+            perc_ckpt,
+            out_dir / "v4_perception_metrics.json",
+            config_path=args.config,
+            mmap_cache_dir=args.mmap_dir or None,
+            warm_start_ckpt=args.warm_start or None,
+        )
         print("V4 PERCEPTION DONE:", {k: v for k, v in t_info.items() if k != "history"}, flush=True)
 
     if args.stage in ("all", "dagger_ppo"):

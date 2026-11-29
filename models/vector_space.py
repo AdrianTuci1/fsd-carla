@@ -121,29 +121,31 @@ class SimpleBEVProjector(nn.Module):
         else:
             self._last_depth_logits = None
 
-        weighted = torch.zeros(
-            b, self.lift_channels, self.nz, g, g, device=cam_feats.device, dtype=cam_feats.dtype
+        bn = b * n_cam
+        feats_flat = feats_low.reshape(bn, self.lift_channels, hf, wf)
+        g_all = (
+            self.proj_grid[:n_cam]
+            .unsqueeze(0)
+            .expand(b, -1, -1, -1, -1, -1)
+            .reshape(bn, self.nz * g, g, 2)
+            .to(dtype=cam_feats.dtype)
         )
-        for ci in range(n_cam):
-            g_ci = (
-                self.proj_grid[ci]
-                .unsqueeze(0)
-                .expand(b, -1, -1, -1, -1)
-                .reshape(b, self.nz * g, g, 2)
-                .to(dtype=cam_feats.dtype)
-            )
-            s_ci = F.grid_sample(
-                feats_low[:, ci], g_ci, mode="bilinear", padding_mode="zeros", align_corners=True
-            ).reshape(b, self.lift_channels, self.nz, g, g)
-            v_ci = self.proj_valid[ci].view(1, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
-            if depth_probs is not None:
-                d_s = F.grid_sample(
-                    depth_probs[:, ci], g_ci, mode="bilinear", padding_mode="zeros", align_corners=True
-                ).reshape(b, self.depth_bins, self.nz, g, g)
-                idx = self.proj_depth_bin[ci].view(1, 1, self.nz, g, g).expand(b, 1, -1, -1, -1)
-                w_d = torch.gather(d_s, 1, idx).clamp(0.0, 1.0)
-                v_ci = v_ci * (0.25 + 1.5 * w_d)
-            weighted = weighted + s_ci * v_ci
+        s_all = F.grid_sample(
+            feats_flat, g_all, mode="bilinear", padding_mode="zeros", align_corners=True
+        ).reshape(b, n_cam, self.lift_channels, self.nz, g, g)
+        v_all = self.proj_valid[:n_cam].view(1, n_cam, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
+        if depth_probs is not None:
+            d_s = F.grid_sample(
+                depth_probs.reshape(bn, self.depth_bins, hf, wf),
+                g_all,
+                mode="bilinear",
+                padding_mode="zeros",
+                align_corners=True,
+            ).reshape(b, n_cam, self.depth_bins, self.nz, g, g)
+            idx = self.proj_depth_bin[:n_cam].view(1, n_cam, 1, self.nz, g, g).expand(b, n_cam, 1, self.nz, g, g)
+            w_d = torch.gather(d_s, 2, idx).clamp(0.0, 1.0)
+            v_all = v_all * (0.25 + 1.5 * w_d)
+        weighted = (s_all * v_all).sum(dim=1)
 
         denom = self.proj_valid[:n_cam].sum(dim=0).clamp(min=1.0).view(1, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
         bev_3d = weighted / denom
@@ -461,28 +463,35 @@ def _bev_focal_plus_dice_loss(
     gamma: float = 2.0,
     dice_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Combined weighted Binary Focal + Soft-Dice Loss (fixes small-object BEV IoU)."""
+    """Scale-invariant per-channel balanced pos-BCE + neg-Focal + 2.0 * Soft-Dice loss."""
+    del pos_weights  # signature preserved; pos normalization is scale-invariant per channel
     bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
     probs = torch.sigmoid(logits)
-    pt = torch.where(targets > 0.5, probs, 1.0 - probs)
-    focal = ((1.0 - pt) ** gamma) * bce
-    w = torch.where(targets > 0.5, pos_weights.view(1, -1, 1, 1), torch.ones_like(targets))
-    focal_loss = (focal * w).mean()
+    pos_mask = (targets > 0.5).to(logits.dtype)
+    neg_mask = 1.0 - pos_mask
+    pos_cnt = pos_mask.sum(dim=(0, 2, 3))
+    neg_cnt = neg_mask.sum(dim=(0, 2, 3))
+    present = (pos_cnt >= 1.0).to(logits.dtype)
 
-    # Batch-level per-channel Soft-Dice: only supervise channels present in the batch so rare classes do not collapse
+    pos_bce = (bce * pos_mask).sum(dim=(0, 2, 3)) / pos_cnt.clamp(min=1.0)
+    neg_focal = ((probs ** gamma) * bce * neg_mask).sum(dim=(0, 2, 3)) / neg_cnt.clamp(min=1.0)
+    focal_per_ch = 0.35 * pos_bce * present + 2.0 * neg_focal
+
     p_flat = probs.flatten(2)
     t_flat = targets.flatten(2)
     inter = (p_flat * t_flat).sum(dim=(0, 2))
     p_sum = p_flat.sum(dim=(0, 2))
     t_sum = t_flat.sum(dim=(0, 2))
     dice_per_ch = 1.0 - (2.0 * inter + 1.0) / (p_sum + t_sum + 1.0)
-    present = (t_sum >= 1.0).to(dice_per_ch.dtype)
+
     if dice_weights is not None:
         w_d = dice_weights.to(device=dice_per_ch.device, dtype=dice_per_ch.dtype)
+        focal_loss = (focal_per_ch * w_d).sum() / w_d.sum().clamp(min=1.0)
         dice_loss = (dice_per_ch * w_d * present).sum() / (w_d * present).sum().clamp(min=1.0)
     else:
+        focal_loss = focal_per_ch.mean()
         dice_loss = (dice_per_ch * present).sum() / present.sum().clamp(min=1.0)
-    return focal_loss + 1.0 * dice_loss
+    return focal_loss + 2.0 * dice_loss
 
 
 class VectorSpaceEncoder(nn.Module):
@@ -641,6 +650,9 @@ class VectorSpaceEncoder(nn.Module):
         else:
             bev_raw = self.projector(cam_feats.reshape(b * t_len, n_cam, c, hf, wf))
             bev_seq = bev_raw.reshape(b, t_len, self.bev_channels, self.grid_size, self.grid_size)
+            if self.projector._last_depth_logits is not None:
+                dl = self.projector._last_depth_logits
+                self.projector._last_depth_logits = dl.reshape(b, t_len, *dl.shape[1:])[:, -1]
 
         if rel_poses_step is None:
             rel_poses_step = (
@@ -727,10 +739,10 @@ class VectorSpaceEncoder(nn.Module):
             gt_sem = F.interpolate(gt_sem, size=sem_logits.shape[-2:], mode="nearest")
 
         custom_pos_w = w.get("sem_pos_weights") if isinstance(w, dict) else None
-        pos_vals = custom_pos_w if custom_pos_w is not None else [5.0, 14.0, 12.0, 1.5, 16.0, 10.0, 10.0, 14.0]
+        pos_vals = custom_pos_w if custom_pos_w is not None else [14.0, 28.0, 20.0, 1.5, 22.0, 14.0, 10.0, 16.0]
         pos_w = torch.tensor(pos_vals, device=device, dtype=gt_sem.dtype)[: sem_logits.shape[1]]
         dice_w = torch.tensor(
-            [1.0, 1.5, 1.1, 1.0, 1.2, 1.2, 1.2, 1.4],
+            [2.0, 2.5, 1.2, 1.0, 1.2, 1.5, 1.5, 1.5],
             device=device,
             dtype=gt_sem.dtype,
         )[: sem_logits.shape[1]]
@@ -767,7 +779,7 @@ class VectorSpaceEncoder(nn.Module):
         if "sign_state" in batch:
             gt_sign = batch["sign_state"].to(device=device, dtype=torch.long)
             sign_weights = torch.tensor([1.0, 6.0, 4.5, 4.5, 4.5], device=device, dtype=perc_out["sign_logits"].dtype)
-            sign_loss = F.cross_entropy(perc_out["sign_logits"], gt_sign, weight=sign_weights, label_smoothing=0.03)
+            sign_loss = F.cross_entropy(perc_out["sign_logits"], gt_sign, weight=sign_weights, label_smoothing=0.0)
             gt_sign_dist = batch["sign_dist"].to(device=device, dtype=perc_out["sign_dist"].dtype)
             sign_valid = ((gt_sign > 0) & (gt_sign_dist.squeeze(-1) >= 0.0)).to(gt_sign_dist.dtype)
             s_err = F.smooth_l1_loss(
@@ -839,5 +851,6 @@ class VectorSpaceEncoder(nn.Module):
             "loss_haz": haz_loss.detach(),
             "loss_depth": depth_loss.detach(),
             "loss_tl_2d": tl_2d_loss.detach(),
+            "loss_ped_2d": ped_2d_loss.detach(),
         }
         return total, metrics

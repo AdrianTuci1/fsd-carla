@@ -107,6 +107,8 @@ def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
     if wb_key:
         env_vars.append({"key": "WANDB_API_KEY", "value": wb_key})
         env_vars.append({"key": "WANDB_BASE_URL", "value": "https://api.forge.coreweave.com"})
+    else:
+        env_vars.append({"key": "WANDB_MODE", "value": "disabled"})
     if modal_tid and modal_tsec:
         env_vars.append({"key": "MODAL_TOKEN_ID", "value": modal_tid})
         env_vars.append({"key": "MODAL_TOKEN_SECRET", "value": modal_tsec})
@@ -181,10 +183,12 @@ else
   git -C /root/fsd-carla pull --ff-only
 fi
 
-mkdir -p /workspace/ue58_v4_dataset /workspace/v4_outputs
-echo "[Bootstrap] Downloading ue58_v4_dataset from Modal Volume fsd-carla-data..."
+mkdir -p /workspace/ue58_v4_dataset /workspace/v4_outputs /tmp/v4_mmap
+echo "[Bootstrap] Downloading ue58_v4_dataset & V3+TL warm-start checkpoint from Modal..."
 modal volume get fsd-carla-data /ue58_v4_dataset /workspace/ --force
+modal volume get fsd-carla-checkpoints /policy/policy_ue58_perc_v3_tl.pt /workspace/policy_v3_warmstart.pt --force
 ls -1 /workspace/ue58_v4_dataset/ep_*.npz | wc -l
+ls -lh /workspace/policy_v3_warmstart.pt
 
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 echo "BOOTSTRAP_DONE"
@@ -192,6 +196,13 @@ echo "BOOTSTRAP_DONE"
 
 
 def bootstrap_pod(ip: str, port: int, background: bool = False) -> None:
+    modal_cfg = Path.home() / ".modal.toml"
+    if modal_cfg.is_file():
+        subprocess.run(
+            ["scp", "-o", "StrictHostKeyChecking=no", "-P", str(port), str(modal_cfg), f"root@{ip}:/root/.modal.toml"],
+            check=True,
+        )
+        _run_ssh(ip, port, "chmod 600 /root/.modal.toml", check=True)
     script = _bootstrap_script()
     cmd = f"cat > /root/bootstrap_v4.sh << 'EOF_BOOTSTRAP'\n{script}\nEOF_BOOTSTRAP\nchmod +x /root/bootstrap_v4.sh && "
     if background:
@@ -212,11 +223,12 @@ def start_pipeline(ip: str, port: int, stage: str = "train_perc", episodes: int 
     remote_cmd = (
         "bash -lc "
         + shlex.quote(
-            "set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; "
+            "set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; export WANDB_MODE=${WANDB_MODE:-disabled}; set +a; "
             f"cd /root/fsd-carla && nohup bash -c "
             + shlex.quote(
                 f"python3 -u -m training.train_v4_pipeline --stage {shlex.quote(stage)} --episodes {int(episodes)} "
-                "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs" + upload_tail
+                "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs "
+                "--warm-start /workspace/policy_v3_warmstart.pt --mmap-dir /tmp/v4_mmap" + upload_tail
             )
             + " > /workspace/v4_pipeline.log 2>&1 < /dev/null &"
         )
