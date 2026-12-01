@@ -109,6 +109,7 @@ def launch_pod(key: str, cloud_type: str = "COMMUNITY") -> dict:
         env_vars.append({"key": "WANDB_BASE_URL", "value": "https://api.forge.coreweave.com"})
     else:
         env_vars.append({"key": "WANDB_MODE", "value": "disabled"})
+    env_vars.append({"key": "RUNPOD_API_KEY", "value": key})
     if modal_tid and modal_tsec:
         env_vars.append({"key": "MODAL_TOKEN_ID", "value": modal_tid})
         env_vars.append({"key": "MODAL_TOKEN_SECRET", "value": modal_tsec})
@@ -220,13 +221,25 @@ def start_pipeline(ip: str, port: int, stage: str = "train_perc", episodes: int 
             " && modal volume put fsd-carla-checkpoints /workspace/v4_outputs/v4_perception_metrics.json /v4_training/v4_perception_metrics.json --force"
             " && echo STAGE2_UPLOAD_DONE"
         )
+    self_terminate = (
+        " _self_terminate() { "
+        "if [ -n \"${RUNPOD_API_KEY:-}\" ] && [ -n \"${RUNPOD_POD_ID:-}\" ]; then "
+        "python3 -c 'import json,os,urllib.request; "
+        "req=urllib.request.Request(\"https://api.runpod.io/graphql\", "
+        "data=json.dumps({\"query\":\"mutation($id:String!){podTerminate(input:{podId:$id})}\",\"variables\":{\"id\":os.environ[\"RUNPOD_POD_ID\"]}}).encode(), "
+        "headers={\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer \"+os.environ[\"RUNPOD_API_KEY\"],\"User-Agent\":\"fsd-carla/1.0\"}); "
+        "print(\"SELF_TERMINATE:\", urllib.request.urlopen(req,timeout=15).read().decode())' || true; "
+        "fi; }; "
+        "trap _self_terminate EXIT; "
+    )
     remote_cmd = (
         "bash -lc "
         + shlex.quote(
             "set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; export WANDB_MODE=${WANDB_MODE:-disabled}; set +a; "
             f"cd /root/fsd-carla && nohup bash -c "
             + shlex.quote(
-                f"python3 -u -m training.train_v4_pipeline --stage {shlex.quote(stage)} --episodes {int(episodes)} "
+                self_terminate
+                + f"python3 -u -m training.train_v4_pipeline --stage {shlex.quote(stage)} --episodes {int(episodes)} "
                 "--dataset-dir /workspace/ue58_v4_dataset --out-dir /workspace/v4_outputs "
                 "--warm-start /workspace/policy_v3_warmstart.pt --mmap-dir /tmp/v4_mmap" + upload_tail
             )

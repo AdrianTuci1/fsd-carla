@@ -357,7 +357,7 @@ def evaluate_v4_perception(model: PolicySystem, loader: DataLoader, device: torc
     union = np.zeros(BEV_SEM_CHANNELS, dtype=np.float64)
     ped_tp, ped_fp, ped_fn = 0.0, 0.0, 0.0
     vox_inter, vox_union = 0.0, 0.0
-    tl_correct, red_tp, red_tot = 0, 0, 0
+    tl_correct, red_tp, red_tot, red_pred = 0, 0, 0, 0
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
@@ -397,17 +397,23 @@ def evaluate_v4_perception(model: PolicySystem, loader: DataLoader, device: torc
         tl_correct += int((tl_p == tl_g).sum().item())
         rm = tl_g == 3
         red_tot += int(rm.sum().item())
+        red_pred += int((tl_p == 3).sum().item())
         red_tp += int(((tl_p == 3) & rm).sum().item())
 
     names = ("veh", "ped", "obs", "drivable", "const", "lane_dashed", "lane_solid", "crosswalk")
     metrics = {f"val_{names[c]}_iou": round(float(inter[c] / max(1.0, union[c])), 4) for c in range(BEV_SEM_CHANNELS)}
+    red_prec = red_tp / max(1, red_pred)
+    red_rec = red_tp / max(1, red_tot)
+    red_f1 = 2.0 * red_prec * red_rec / max(1e-6, red_prec + red_rec)
     metrics.update(
         {
             "val_ped_recall": round(float(ped_tp / max(1.0, ped_tp + ped_fn)), 4),
             "val_ped_precision": round(float(ped_tp / max(1.0, ped_tp + ped_fp)), 4),
             "val_vox_iou": round(float(vox_inter / max(1.0, vox_union)), 4),
             "val_tl_acc": round(tl_correct / max(1, total), 4),
-            "val_red_light_recall": round(red_tp / max(1, red_tot), 4),
+            "val_red_light_recall": round(red_rec, 4),
+            "val_red_light_precision": round(red_prec, 4),
+            "val_red_light_f1": round(red_f1, 4),
             "val_ade_m": round(ade_sum / max(1, total), 4),
         }
     )
@@ -652,11 +658,20 @@ def train_v4_perception(
     wandb_project: str | None = "fsd-carla",
     mmap_cache_dir: str | Path | None = None,
     warm_start_ckpt: str | Path | None = None,
+    epochs_override: int | None = None,
+    lr_override: float | None = None,
+    batch_size_override: int | None = None,
 ) -> dict:
     """Train V4 Stride-4 FPN + BEVDepth + 2D Spatial TL/Ped Heatmaps on UE 5.8 dataset."""
     with open(config_path, "r", encoding="utf-8") as fp:
         cfg = yaml.safe_load(fp)
-    tr = cfg["training"]
+    tr = dict(cfg["training"])
+    if epochs_override is not None:
+        tr["epochs"] = int(epochs_override)
+    if lr_override is not None:
+        tr["lr"] = float(lr_override)
+    if batch_size_override is not None:
+        tr["batch_size"] = int(batch_size_override)
     bb = cfg["backbone"]
     perc_w = cfg["perception_heads"]["loss_weights"]
 
@@ -797,7 +812,7 @@ def train_v4_perception(
                 perc_loss, pm = model.vector_space.compute_perception_loss(perc_out, batch, loss_weights=perc_w)
                 pol_ctx = torch.cat([vs_tokens, perc_out["semantic_tokens"]], dim=1)
                 pol_loss, _ = model.policy.compute_loss(pol_ctx, route, speed, gt_wp, gt_spd, gt_stop)
-                loss = perc_loss + 0.65 * pol_loss
+                loss = perc_loss + 1.5 * pol_loss
 
             (loss / grad_accum).backward()
             if (s_i + 1) % grad_accum == 0 or (s_i + 1) == len(train_loader):
@@ -841,13 +856,14 @@ def train_v4_perception(
             wandb.log({f"v4_perc/{k}": v for k, v in row.items()})
 
         score = (
-            1.5 * val_m["val_tl_acc"]
-            + 2.0 * val_m["val_red_light_recall"]
-            + 1.5 * val_m["val_ped_recall"]
-            + 1.5 * val_m["val_veh_iou"]
+            2.0 * val_m["val_tl_acc"]
+            + 2.0 * val_m["val_red_light_f1"]
+            + 2.5 * val_m["val_ped_iou"]
+            + 1.8 * val_m["val_veh_iou"]
+            + 1.2 * val_m["val_drivable_iou"]
             + 1.0 * val_m["val_vox_iou"]
             + 0.8 * (val_m["val_lane_dashed_iou"] + val_m["val_lane_solid_iou"] + val_m["val_crosswalk_iou"])
-            - 0.2 * val_m["val_ade_m"]
+            - 0.6 * val_m["val_ade_m"]
         )
         if score >= best_score:
             best_score = score
@@ -875,11 +891,14 @@ def run_v4_balanced_dagger_and_ppo(
     host: str = "127.0.0.1",
     port: int = 2000,
     wandb_project: str | None = "fsd-carla",
+    skip_dagger_if_exists: bool = False,
+    commit_fn=None,
 ) -> dict:
     """Run stationary-capped interactive DAgger (max 25% standstill) + KL-PPO on frozen Perception V4."""
     with open(config_path, "r", encoding="utf-8") as fp:
         cfg = yaml.safe_load(fp)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     blob = torch.load(base_ckpt, map_location=device, weights_only=True)
     model = PolicySystem(cfg, pretrained_backbone=False).to(device)
     model.load_state_dict(blob["model"] if "model" in blob else blob, strict=False)
@@ -887,127 +906,134 @@ def run_v4_balanced_dagger_and_ppo(
     model.vector_space.eval().requires_grad_(False)
     init_pol = copy.deepcopy(model.policy.state_dict())
 
-    env = CarlaClosedLoopEnv(host=host, port=port, town="Town10HD", enable_depth=False)
-    towns = _discover_real_towns(env)
     bb = cfg["backbone"]
     stride = int(bb.get("fpn_stride", 4))
     feat_hw = (288 // stride, 512 // stride) if bb["name"] == "convnext_tiny" else (20, 36)
-    rays = compute_static_camera_rays(env.calibs, feat_hw[0], feat_hw[1]).to(device)
-    win_t = int(cfg["vector_space"]["temporal_frames"])
+    win_t = int(cfg["training"].get("train_window_size", 2))
     pid = PurePursuitPID(**cfg["pid_controller"])
     shield = SafetyShield()
     rng = np.random.default_rng(888)
 
-    buf_moving: list[tuple] = []
-    buf_stopped: list[tuple] = []
-    optimizer = torch.optim.AdamW(model.policy.parameters(), lr=1.2e-4, weight_decay=1e-2)
-    best_dg_score = -1.0
     dagger_hist = []
+    towns = ["Town10HD"]
+    rays = None
+    if not (skip_dagger_if_exists and Path(dagger_ckpt).is_file()):
+        env = CarlaClosedLoopEnv(host=host, port=port, town="Town10HD", enable_depth=False)
+        towns = _discover_real_towns(env)
+        rays = compute_static_camera_rays(env.calibs, feat_hw[0], feat_hw[1]).to(device)
+        buf_moving: list[tuple] = []
+        buf_stopped: list[tuple] = []
+        optimizer = torch.optim.AdamW(model.policy.parameters(), lr=1.2e-4, weight_decay=1e-2)
+        best_dg_score = -1.0
 
-    try:
-        beta_sched = (0.45, 0.30, 0.15, 0.05, 0.0)
-        for it in range(5):
-            beta = beta_sched[it]
-            ep_scores = []
-            model.policy.eval()
-            for ep in range(8):
-                tw = towns[(it * 8 + ep) % len(towns)]
-                sample, _ = env.reset(route_idx=(it * 11 + ep * 3) % 140, town=tw, num_vehicles=24, num_pedestrians=14, weather_idx=ep % 4, max_steps=340)
-                pid.reset()
-                win = [sample] * win_t
-                cols, reds = 0, 0
-                fm = StepMetrics()
-                for _s in range(340):
-                    with torch.no_grad():
-                        imgs = torch.stack([torch.from_numpy(f.rgb_6cam).permute(0, 3, 1, 2).float() / 255.0 for f in win], dim=0).unsqueeze(0).to(device)
-                        rel_l = [np.eye(4, dtype=np.float32)] + [relative_pose_se3(win[k - 1].ego_pose_4x4, win[k].ego_pose_4x4) for k in range(1, len(win))]
-                        rel_t = torch.from_numpy(np.stack(rel_l, axis=0)).unsqueeze(0).to(device)
-                        last = win[-1]
-                        nav_t = torch.from_numpy(rasterize_nav_map(last.route_waypoints)).unsqueeze(0).to(device)
-                        fhr = last.metadata.get("front_rgb_hr") if last.metadata else None
-                        fhr_t = torch.from_numpy(fhr).permute(2, 0, 1).unsqueeze(0).float().to(device) / 255.0 if fhr is not None else imgs[:, -1, 0]
-                        with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
-                            b, t_l, n_c, c, h, w = imgs.shape
-                            feats = model.backbone(imgs.reshape(b * t_l, n_c, c, h, w)).reshape(b, t_l, n_c, -1, feat_hw[0], feat_hw[1])
-                            vs = model.vector_space(feats, rays, rel_poses_step=rel_t, nav_map=nav_t)
-                            perc = model.vector_space.predict_perception(vs, front_cam_feats=feats[:, -1, 0], front_rgb=fhr_t)
-                            pctx = torch.cat([vs, perc["semantic_tokens"]], dim=1).float()
-                        rt_t = torch.from_numpy(last.route_waypoints).unsqueeze(0).float().to(device)
-                        sp_t = torch.tensor([[last.ego_speed_mps]], dtype=torch.float32, device=device)
-                        pred = model.policy(pctx, rt_t, sp_t, num_vs_tokens=vs.shape[1])
+        try:
+            beta_sched = (0.45, 0.30, 0.15, 0.05, 0.0)
+            for it in range(5):
+                beta = beta_sched[it]
+                ep_scores = []
+                tw = towns[0] if it < 3 else towns[-1]
+                model.policy.eval()
+                for ep in range(8):
+                    sample, _ = env.reset(route_idx=(it * 11 + ep * 3) % 140, town=tw, num_vehicles=24, num_pedestrians=14, weather_idx=ep % 4, max_steps=340)
+                    pid.reset()
+                    win = [sample] * win_t
+                    cols, reds = 0, 0
+                    fm = StepMetrics()
+                    for _s in range(340):
+                        with torch.no_grad():
+                            imgs = torch.stack([torch.from_numpy(f.rgb_6cam).permute(0, 3, 1, 2).float() / 255.0 for f in win], dim=0).unsqueeze(0).to(device)
+                            rel_l = [np.eye(4, dtype=np.float32)] + [relative_pose_se3(win[k - 1].ego_pose_4x4, win[k].ego_pose_4x4) for k in range(1, len(win))]
+                            rel_t = torch.from_numpy(np.stack(rel_l, axis=0)).unsqueeze(0).to(device)
+                            last = win[-1]
+                            nav_t = torch.from_numpy(rasterize_nav_map(last.route_waypoints)).unsqueeze(0).to(device)
+                            fhr = last.metadata.get("front_rgb_hr") if last.metadata else None
+                            fhr_t = torch.from_numpy(fhr).permute(2, 0, 1).unsqueeze(0).float().to(device) / 255.0 if fhr is not None else imgs[:, -1, 0]
+                            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
+                                b, t_l, n_c, c, h, w = imgs.shape
+                                feats = model.backbone(imgs.reshape(b * t_l, n_c, c, h, w)).reshape(b, t_l, n_c, -1, feat_hw[0], feat_hw[1])
+                                vs = model.vector_space(feats, rays, rel_poses_step=rel_t, nav_map=nav_t)
+                                perc = model.vector_space.predict_perception(vs, front_cam_feats=feats[:, -1, 0], front_rgb=fhr_t)
+                                pctx = torch.cat([vs, perc["semantic_tokens"]], dim=1).float()
+                            rt_t = torch.from_numpy(last.route_waypoints).unsqueeze(0).float().to(device)
+                            sp_t = torch.tensor([[last.ego_speed_mps]], dtype=torch.float32, device=device)
+                            pred = model.policy(pctx, rt_t, sp_t, num_vs_tokens=vs.shape[1])
 
-                    row_item = (
-                        pctx[0].cpu(), rt_t[0].cpu(), sp_t[0].cpu(),
-                        torch.from_numpy(sample.expert_waypoints).float(),
-                        torch.tensor([sample.target_speed_mps], dtype=torch.float32),
-                        torch.tensor([sample.stop_flag], dtype=torch.float32),
-                        torch.tensor([2.5 if (sample.stop_flag > 0.5 or sample.traffic_light_state == 3 or fm.lateral_error_m > 0.4) else 1.0], dtype=torch.float32),
-                    )
-                    if sample.stop_flag > 0.5 and sample.ego_speed_mps < 0.5:
-                        buf_stopped.append(row_item)
-                    else:
-                        buf_moving.append(row_item)
-
-                    if float(rng.random()) < beta:
-                        cmd = pid.step(sample.expert_waypoints, sample.target_speed_mps, sample.ego_speed_mps, stop_prob=sample.stop_flag, dt=0.1)
-                    else:
-                        wps_p = pred["waypoints"][0].cpu().numpy()
-                        safe = shield.filter_controls(
-                            wps_p, float(pred["target_speed"][0, 0].item()), float(torch.sigmoid(pred["stop_logit"][0, 0]).item()),
-                            torch.sigmoid(perc["bev_semantic_logits"][0].float()).cpu().numpy(),
-                            torch.softmax(perc["tl_logits"][0].float(), dim=-1).cpu().numpy(), float(perc["tl_dist"][0, 0].item()),
-                            torch.softmax(perc["sign_logits"][0].float(), dim=-1).cpu().numpy(), float(perc["sign_dist"][0, 0].item()),
-                            voxel_occ_probs=torch.sigmoid(perc["voxel_occ_logits"][0].float()).cpu().numpy(),
+                        row_item = (
+                            pctx[0].cpu(), rt_t[0].cpu(), sp_t[0].cpu(),
+                            torch.from_numpy(sample.expert_waypoints).float(),
+                            torch.tensor([sample.target_speed_mps], dtype=torch.float32),
+                            torch.tensor([sample.stop_flag], dtype=torch.float32),
+                            torch.tensor([2.5 if (sample.stop_flag > 0.5 or sample.traffic_light_state == 3 or fm.lateral_error_m > 0.4) else 1.0], dtype=torch.float32),
                         )
-                        ts, stp = safe.target_speed, safe.stop_prob
-                        if safe.reason == "CLEAR" and sample.ego_speed_mps < 1.2 and float(wps_p[-1, 0]) > 2.5:
-                            ts, stp = max(ts, 3.2), min(stp, 0.30)
-                        cmd = pid.step(wps_p, ts, sample.ego_speed_mps, stop_prob=stp, dt=0.1)
+                        if sample.stop_flag > 0.5 and sample.ego_speed_mps < 0.5:
+                            buf_stopped.append(row_item)
+                        else:
+                            buf_moving.append(row_item)
 
-                    nxt, _rew, done, info = env.step(cmd.steer, cmd.throttle, cmd.brake)
-                    fm = info["metrics"]
-                    if fm.collision_type != "none":
-                        cols += 1
-                    if fm.red_light_violation:
-                        reds += 1
-                    win = win[1:] + [nxt]
-                    sample = nxt
-                    if done:
-                        break
-                ep_scores.append(float(fm.route_completion_pct) * (0.6 ** cols) * (0.7 ** reds))
+                        if float(rng.random()) < beta:
+                            cmd = pid.step(sample.expert_waypoints, sample.target_speed_mps, sample.ego_speed_mps, stop_prob=sample.stop_flag, dt=0.1)
+                        else:
+                            wps_p = pred["waypoints"][0].cpu().numpy()
+                            safe = shield.filter_controls(
+                                wps_p, float(pred["target_speed"][0, 0].item()), float(torch.sigmoid(pred["stop_logit"][0, 0]).item()),
+                                torch.sigmoid(perc["bev_semantic_logits"][0].float()).cpu().numpy(),
+                                torch.softmax(perc["tl_logits"][0].float(), dim=-1).cpu().numpy(), float(perc["tl_dist"][0, 0].item()),
+                                torch.softmax(perc["sign_logits"][0].float(), dim=-1).cpu().numpy(), float(perc["sign_dist"][0, 0].item()),
+                                voxel_occ_probs=torch.sigmoid(perc["voxel_occ_logits"][0].float()).cpu().numpy(),
+                            )
+                            ts, stp = safe.target_speed, safe.stop_prob
+                            if safe.reason == "CLEAR" and sample.ego_speed_mps < 1.2 and float(wps_p[-1, 0]) > 2.5:
+                                ts, stp = max(ts, 3.2), min(stp, 0.30)
+                            cmd = pid.step(wps_p, ts, sample.ego_speed_mps, stop_prob=stp, dt=0.1)
 
-            # Cap stationary examples <= 25% of training replay buffer to prevent standstill collapse!
-            max_stop = max(16, int(len(buf_moving) * 0.33))
-            stop_sample = buf_stopped[-max_stop:] if len(buf_stopped) > max_stop else buf_stopped
-            combined = buf_moving + stop_sample
-            ds = TensorDataset(*(torch.stack([r[k] for r in combined]) for k in range(7)))
-            dl = DataLoader(ds, batch_size=64, shuffle=True)
-            model.policy.train()
-            ref_p = {k: v.to(device) for k, v in init_pol.items()}
-            for _ep in range(5):
-                for b_c, b_r, b_s, b_w, b_gtsp, b_st, b_wt in dl:
-                    b_c, b_r, b_s = b_c.to(device), b_r.to(device), b_s.to(device)
-                    b_w, b_gtsp, b_st, b_wt = b_w.to(device), b_gtsp.to(device), b_st.to(device), b_wt.to(device)
-                    pr = model.policy(b_c, b_r, b_s, num_vs_tokens=cfg["vector_space"]["num_queries"])
-                    wpl = torch.nn.functional.smooth_l1_loss(pr["waypoints"][..., 0], b_w[..., 0], reduction="none").mean(dim=1) + 3.0 * torch.nn.functional.smooth_l1_loss(pr["waypoints"][..., 1], b_w[..., 1], reduction="none").mean(dim=1)
-                    spl = torch.nn.functional.smooth_l1_loss(pr["target_speed"], b_gtsp, reduction="none").squeeze(-1)
-                    stl = torch.nn.functional.binary_cross_entropy_with_logits(pr["stop_logit"], b_st, reduction="none").squeeze(-1)
-                    sup = ((wpl + 0.5 * spl + 0.5 * stl) * b_wt.squeeze(-1)).mean()
-                    anc = sum((p - ref_p[n]).pow(2).mean() for n, p in model.policy.named_parameters()) * 1e-3
-                    optimizer.zero_grad(set_to_none=True)
-                    (sup + anc).backward()
-                    torch.nn.utils.clip_grad_norm_(model.policy.parameters(), 1.0)
-                    optimizer.step()
+                        nxt, _rew, done, info = env.step(cmd.steer, cmd.throttle, cmd.brake)
+                        fm = info["metrics"]
+                        if fm.collision_type != "none":
+                            cols += 1
+                        if fm.red_light_violation:
+                            reds += 1
+                        win = win[1:] + [nxt]
+                        sample = nxt
+                        if done:
+                            break
+                    ep_scores.append(float(fm.route_completion_pct) * (0.6 ** cols) * (0.7 ** reds))
 
-            sc = float(np.mean(ep_scores))
-            dg_row = {"iter": it + 1, "beta": beta, "moving": len(buf_moving), "stopped_kept": len(stop_sample), "mean_driving_score": round(sc, 2)}
-            dagger_hist.append(dg_row)
-            print(f"[V4 DAgger {it + 1}/5] {dg_row}", flush=True)
-            if sc >= best_dg_score or not Path(dagger_ckpt).is_file():
-                best_dg_score = sc
-                torch.save({"model": model.state_dict(), "config": cfg, "dagger": dg_row}, dagger_ckpt)
-    finally:
-        env.close()
+                # Cap stationary examples <= 25% of training replay buffer to prevent standstill collapse!
+                max_stop = max(16, int(len(buf_moving) * 0.33))
+                stop_sample = buf_stopped[-max_stop:] if len(buf_stopped) > max_stop else buf_stopped
+                combined = buf_moving + stop_sample
+                ds = TensorDataset(*(torch.stack([r[k] for r in combined]) for k in range(7)))
+                dl = DataLoader(ds, batch_size=64, shuffle=True)
+                model.policy.train()
+                ref_p = {k: v.to(device) for k, v in init_pol.items()}
+                for _ep in range(5):
+                    for b_c, b_r, b_s, b_w, b_gtsp, b_st, b_wt in dl:
+                        b_c, b_r, b_s = b_c.to(device), b_r.to(device), b_s.to(device)
+                        b_w, b_gtsp, b_st, b_wt = b_w.to(device), b_gtsp.to(device), b_st.to(device), b_wt.to(device)
+                        pr = model.policy(b_c, b_r, b_s, num_vs_tokens=cfg["vector_space"]["num_queries"])
+                        wpl = torch.nn.functional.smooth_l1_loss(pr["waypoints"][..., 0], b_w[..., 0], reduction="none").mean(dim=1) + 3.0 * torch.nn.functional.smooth_l1_loss(pr["waypoints"][..., 1], b_w[..., 1], reduction="none").mean(dim=1)
+                        spl = torch.nn.functional.smooth_l1_loss(pr["target_speed"], b_gtsp, reduction="none").squeeze(-1)
+                        stl = torch.nn.functional.binary_cross_entropy_with_logits(pr["stop_logit"], b_st, reduction="none").squeeze(-1)
+                        sup = ((wpl + 0.5 * spl + 0.5 * stl) * b_wt.squeeze(-1)).mean()
+                        anc = sum((p - ref_p[n]).pow(2).mean() for n, p in model.policy.named_parameters()) * 1e-3
+                        optimizer.zero_grad(set_to_none=True)
+                        (sup + anc).backward()
+                        torch.nn.utils.clip_grad_norm_(model.policy.parameters(), 1.0)
+                        optimizer.step()
+
+                sc = float(np.mean(ep_scores))
+                dg_row = {"iter": it + 1, "town": tw, "beta": beta, "moving": len(buf_moving), "stopped_kept": len(stop_sample), "mean_driving_score": round(sc, 2)}
+                dagger_hist.append(dg_row)
+                print(f"[V4 DAgger {it + 1}/5] {dg_row}", flush=True)
+                if sc >= best_dg_score or not Path(dagger_ckpt).is_file():
+                    best_dg_score = sc
+                    torch.save({"model": model.state_dict(), "config": cfg, "dagger": dg_row}, dagger_ckpt)
+            if commit_fn is not None:
+                commit_fn()
+        finally:
+            env.close()
+    else:
+        print(f"[V4 DAgger] Skipping DAgger; reusing existing {dagger_ckpt}", flush=True)
 
     # Stage 3b: KL-Anchored PPO RL from best balanced DAgger checkpoint
     dg_blob = torch.load(dagger_ckpt, map_location=device, weights_only=True)
@@ -1018,14 +1044,18 @@ def run_v4_balanced_dagger_and_ppo(
     ppo_opt = torch.optim.AdamW(list(wrapper.system.policy.parameters()) + list(wrapper.value_head.parameters()) + [wrapper.log_std], lr=8e-5, weight_decay=1e-3)
 
     env_rl = CarlaClosedLoopEnv(host=host, port=port, town="Town10HD", enable_depth=False)
+    towns = _discover_real_towns(env_rl)
+    if rays is None:
+        rays = compute_static_camera_rays(env_rl.calibs, feat_hw[0], feat_hw[1]).to(device)
     best_rl_score = -1.0
     ppo_hist = []
     try:
         ep_idx = 0
         for upd in range(12):
+            tw_ppo = towns[0] if upd < 8 else towns[-1]
             ctx_l, rt_l, sp_l, act_l, lp_l, rew_l, done_l, val_l = [], [], [], [], [], [], [], []
             ep_scores, ep_cols = [], []
-            sample, _ = env_rl.reset(route_idx=(ep_idx * 4) % 140, town=towns[ep_idx % len(towns)], num_vehicles=24, num_pedestrians=14, weather_idx=ep_idx % 4, max_steps=340)
+            sample, _ = env_rl.reset(route_idx=(ep_idx * 4) % 140, town=tw_ppo, num_vehicles=24, num_pedestrians=14, weather_idx=ep_idx % 4, max_steps=340)
             pid.reset()
             win = [sample] * win_t
             cur_cols, cur_reds, last_m = 0, 0, StepMetrics()
@@ -1038,7 +1068,7 @@ def run_v4_balanced_dagger_and_ppo(
                     nav_t = torch.from_numpy(rasterize_nav_map(sample.route_waypoints)).unsqueeze(0).to(device)
                     fhr = sample.metadata.get("front_rgb_hr") if sample.metadata else None
                     fhr_t = torch.from_numpy(fhr).permute(2, 0, 1).unsqueeze(0).float().to(device) / 255.0 if fhr is not None else imgs[:, -1, 0]
-                    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(device.type == "cuda")):
                         b, t_l, n_c, c, h, w = imgs.shape
                         feats = wrapper.system.backbone(imgs.reshape(b * t_l, n_c, c, h, w)).reshape(b, t_l, n_c, -1, feat_hw[0], feat_hw[1])
                         vs = wrapper.system.vector_space(feats, rays, rel_poses_step=rel_t, nav_map=nav_t)
@@ -1074,7 +1104,7 @@ def run_v4_balanced_dagger_and_ppo(
                     ep_scores.append(float(last_m.route_completion_pct) * (0.6 ** cur_cols) * (0.7 ** cur_reds))
                     ep_cols.append(cur_cols)
                     ep_idx += 1
-                    sample, _ = env_rl.reset(route_idx=(ep_idx * 4) % 140, town=towns[ep_idx % len(towns)], num_vehicles=24, num_pedestrians=14, weather_idx=ep_idx % 4, max_steps=340)
+                    sample, _ = env_rl.reset(route_idx=(ep_idx * 4) % 140, town=tw_ppo, num_vehicles=24, num_pedestrians=14, weather_idx=ep_idx % 4, max_steps=340)
                     pid.reset()
                     win = [sample] * win_t
                     cur_cols, cur_reds = 0, 0
@@ -1096,6 +1126,8 @@ def run_v4_balanced_dagger_and_ppo(
             if m_sc >= best_rl_score or not Path(rl_ckpt).is_file():
                 best_rl_score = m_sc
                 torch.save({"model": wrapper.system.state_dict(), "config": cfg, "ppo": prow}, rl_ckpt)
+                if commit_fn is not None:
+                    commit_fn()
     finally:
         env_rl.close()
 

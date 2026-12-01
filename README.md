@@ -1,14 +1,29 @@
 # FSD-CARLA: Vision-Only Autonomous Driving & Interactive 360° Reality View
 
-https://github.com/user-attachments/assets/e41d6f17-a1cb-4d0e-b34f-4ba4a029e5bf
+https://github.com/user-attachments/assets/b9819178-dde0-42e4-bd84-377f69e647a7
 
-> **Live CARLA 1.0 (Unreal Engine 5.8) Perception V3 Vision-Only Highlight Reel (2m 30s / 150.0s, 720p H.264 — 7.17 MB)** ([backup MP4](assets/fsd_carla_ue58_showcase.mp4) · [poster](assets/fsd_carla_ue58_showcase_poster.png)): Strict vision-only closed-loop rollout in `Town10HD` (`42.0 FPS`, `30.33` driving score across 12 diverse routes, up to `90.4%` route completion / `404.7 m` in HardRainSunset) powered by **unfrozen UE 5.8 8-channel BEV + 3D Voxel fine-tuning**, **voxel-confirmed SafetyShield** (`Z > 0.5 m` cluster filter + `±2.0 m` crosswalk corridor), **crisp ridge-NMS dashed/solid lanes + zebra crosswalks**, and **illuminated BEV traffic-light stop bars** across Heavy Rain, Dense Traffic, Pedestrian Crosswalks, Work-Zones & Intersections.
+> **Live CARLA 1.0 (Unreal Engine 5.8) Perception V4 Vision-Only Highlight Reel (2m 30s / 150.0s, 720p H.264 — 7.56 MB)** ([backup MP4](assets/fsd_carla_ue58_showcase.mp4) · [poster](assets/fsd_carla_ue58_showcase_poster.png)): Strict vision-only multi-town closed-loop rollout across `Town10HD` and `Town15` (`30.9 FPS` BF16, **`32.78`** mean driving score across 30 routes vs `30.33` V3 on 12 routes, **`44.92%`** mean route completion with **7 full route completions up to `95.6%`** and **`0` pedestrian collisions**) powered by **Stride-4 (`72×128`) 4-scale ConvNeXt-Tiny FPN**, **32-bin BEVDepth distribution lifting**, **high-res `1024×576` 2D TL/Ped heatmaps (`93.36%` TL accuracy / `94.22%` RED precision)**, and **road-masked anti-noise vectorized BEV rendering**.
 
-End-to-end modular vision-only autonomous driving system combining **closed-loop control (24+ FPS)** from 6 synchronized RGB cameras, an interactive **360° Reality View** generated in 8-frame chunks (`~150–200 ms` distilled), and a **sub-millisecond deterministic geometric overlay** (predicted trajectory ribbon, directional chevrons, and 3D ego car with steered front wheels & brake lights).
+End-to-end modular vision-only autonomous driving system combining **closed-loop control (30+ FPS)** from 6 synchronized RGB cameras, an interactive **360° Reality View** generated in 8-frame chunks (`~150–200 ms` distilled), and a **sub-millisecond deterministic geometric overlay** (predicted trajectory ribbon, directional chevrons, and 3D ego car with steered front wheels & brake lights).
 
 - **Zero local training**: all training runs in the cloud on **Modal.com**, **Verda Cloud** (Terraform), **RunPod**, or **GCP**.
-- **Zero new data collection**: professional ETL adapters built on **existing open-source 6-camera datasets** (`rethinklab/Bench2Drive-V0.0.4` + lossless `.npz` depth, `rethinklab/Bench2Drive` Mini/Base, and `nuScenes`), with **Pseudo-Orbital 3D Splatting + Held-Out Camera NVS** for Reality View supervision.
+- **Zero manual dataset work**: supports **CARLA 1.0 (UE 5.8)** multi-town collection + online balanced DAgger/PPO on **Modal** as well as open-source 6-camera datasets (`rethinklab/Bench2Drive-V0.0.4` + lossless `.npz` depth, `rethinklab/Bench2Drive` Mini/Base, and `nuScenes`), with **Pseudo-Orbital 3D Splatting + Held-Out Camera NVS** for Reality View supervision.
 - **Cloud Run GPU (`nvidia-l4`) simulation prototyping**: Terraform + Docker setup supporting both scale-to-zero **Replay + Kinematic Bicycle** mode and **Headless CARLA 0.9.15 Vulkan** mode, plus a **GCE `g2-standard-8` (L4)** Terraform module for multi-hour `Town05` benchmarks and optional DAgger.
+
+---
+
+## V4 Benchmark Results (CARLA 1.0 / Unreal Engine 5.8)
+
+**V4 Architecture Upgrades**: Stride-4 `72×128` 4-scale ConvNeXt-Tiny FPN (16× spatial area vs Stride-16), BEVDepth 32-bin depth-distribution lifting, 8-channel `256×256` BEV + `Z=8` 3D Voxels, high-res `1024×576` front-camera 2D TL/Ped heatmap head (`sigmoid`-bounded), BF16 streaming inference (`30.9 FPS`), balanced multi-town DAgger + KL-PPO (`policy_v4_best.pt`), and road-masked anti-noise vectorized BEV rendering.
+
+| Metric | V3 Baseline (`Town10HD`, 12 routes) | V4 Stride-4 Final (`Town10HD` + `Town15`, 30 routes) |
+| :--- | :--- | :--- |
+| **Mean Driving Score** | `30.33` | **`32.78`** (top routes: `95.6`, `95.4`, `95.4`) |
+| **Mean Route Completion** | `32.76%` | **`44.92%`** (**7 routes completed** at `95.1%–95.6%`) |
+| **Collisions / km** | `3.15` | **`1.32`** (`-58%`, 7 total across 30 routes) |
+| **Pedestrian Collisions / Crosswalk Yields** | — | **`0` collisions** · **`7/8` (`87.5%`)** clean yields |
+| **Control Throughput** | `42.0 FPS` (`FP16`) | **`30.9 FPS`** (`BF16` Stride-4 + BEVDepth) |
+| **Offline Perception (24,837 UE 5.8 frames across `Town10HD`, `Town15`, `Town12`)** | `82.6%` TL acc | **`93.36%` TL Acc** · **`94.22%` RED Prec** (`85.52%` Rec, `89.66%` F1)<br>`63.34%` Road IoU (`69.41%` peak) · `59.74%` 3D Voxel IoU (`66.31%` peak) · `32.90%` Veh IoU (`37.68%` peak) · `21.24% / 17.48% / 24.66%` Solid/Dashed/Crosswalk IoU |
 
 ---
 

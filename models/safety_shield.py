@@ -26,11 +26,11 @@ class SafetyShield:
     def __init__(
         self,
         max_decel_mps2: float = 2.6,
-        red_light_prob_thresh: float = 0.55,
+        red_light_prob_thresh: float = 0.65,
         red_light_max_dist_m: float = 24.0,
         stop_sign_prob_thresh: float = 0.55,
         stop_sign_max_dist_m: float = 14.0,
-        ped_prob_thresh: float = 0.55,
+        ped_prob_thresh: float = 0.60,
         veh_obs_prob_thresh: float = 0.55,
         corridor_half_width_m: float = 1.15,
         ped_corridor_half_width_m: float = 2.0,

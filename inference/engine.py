@@ -42,8 +42,9 @@ class AutonomousDrivingEngine:
             diff_cfg = yaml.safe_load(f)
 
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.use_fp16 = self.device.type == "cuda"
-        self.amp_dtype = torch.float16 if self.use_fp16 else torch.float32
+        self.use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        self.use_fp16 = self.device.type == "cuda" and not self.use_bf16
+        self.amp_dtype = torch.bfloat16 if self.use_bf16 else (torch.float16 if self.use_fp16 else torch.float32)
 
         ckpt_state: dict[str, torch.Tensor] | None = None
         if policy_ckpt and Path(policy_ckpt).is_file():
@@ -133,6 +134,8 @@ class AutonomousDrivingEngine:
             self.policy.half()
             if self.dit is not None:
                 self.dit.half()
+        elif self.use_bf16 and self.dit is not None:
+            self.dit.half()
 
         if os.getenv("ENABLE_TORCH_COMPILE", "0") == "1" and hasattr(torch, "compile") and self.device.type == "cuda":
             self.backbone = torch.compile(self.backbone, mode="reduce-overhead")
@@ -174,64 +177,67 @@ class AutonomousDrivingEngine:
     ) -> dict:
         """Execute Modules 1 (with 256x256 BEV/Voxels/TL/Signs/Hazard) + 2 + PID + XAI attribution."""
         t0 = time.perf_counter()
+        in_dtype = torch.float16 if self.use_fp16 else torch.float32
         imgs = torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
-        imgs = (imgs.float() / 255.0).to(self.amp_dtype)
+        imgs = (imgs.float() / 255.0).to(in_dtype)
         front_hr_t = (
-            (torch.from_numpy(front_rgb_hr).permute(2, 0, 1).unsqueeze(0).to(self.device).float() / 255.0).to(self.amp_dtype)
+            (torch.from_numpy(front_rgb_hr).permute(2, 0, 1).unsqueeze(0).to(self.device).float() / 255.0).to(in_dtype)
             if front_rgb_hr is not None
             else imgs[:, 0]
         )
 
-        feats = self.backbone(imgs)  # [1, 6, D, Hf, Wf]
-        hf, wf = feats.shape[-2], feats.shape[-1]
-        if self._cached_rays is None or self._cached_rays.shape[1:3] != (hf, wf):
-            self._cached_rays = compute_static_camera_rays(calibs, hf, wf).to(self.device)
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16):
+            feats = self.backbone(imgs)  # [1, 6, D, Hf, Wf]
+            hf, wf = feats.shape[-2], feats.shape[-1]
+            if self._cached_rays is None or self._cached_rays.shape[1:3] != (hf, wf):
+                self._cached_rays = compute_static_camera_rays(calibs, hf, wf).to(self.device)
 
-        T_rel = None
-        if self._prev_pose is not None:
-            T_np = relative_pose_se3(self._prev_pose, ego_pose_4x4)
-            T_rel = torch.from_numpy(T_np).unsqueeze(0).to(self.device)
-        self._prev_pose = ego_pose_4x4.copy()
+            T_rel = None
+            if self._prev_pose is not None:
+                T_np = relative_pose_se3(self._prev_pose, ego_pose_4x4)
+                T_rel = torch.from_numpy(T_np).unsqueeze(0).to(self.device)
+            self._prev_pose = ego_pose_4x4.copy()
 
-        nav_np = rasterize_nav_map(route_waypoints)
-        nav_t = torch.from_numpy(nav_np).unsqueeze(0).to(self.device, dtype=self.amp_dtype)
+            nav_np = rasterize_nav_map(route_waypoints)
+            nav_t = torch.from_numpy(nav_np).unsqueeze(0).to(self.device, dtype=in_dtype)
 
-        if return_xai:
-            vs_tokens, cam_attn = self.vector_space.encode_single_frame(
-                feats,
-                self._cached_rays,
-                return_attn=True,
-                nav_map=nav_t,
-                T_curr_from_prev=T_rel,
-                use_streaming_temporal=True,
+            if return_xai:
+                vs_tokens, cam_attn = self.vector_space.encode_single_frame(
+                    feats,
+                    self._cached_rays,
+                    return_attn=True,
+                    nav_map=nav_t,
+                    T_curr_from_prev=T_rel,
+                    use_streaming_temporal=True,
+                )
+            else:
+                vs_tokens = self.vector_space.encode_single_frame(
+                    feats,
+                    self._cached_rays,
+                    return_attn=False,
+                    nav_map=nav_t,
+                    T_curr_from_prev=T_rel,
+                    use_streaming_temporal=True,
+                )
+                cam_attn = None
+
+            perc_out = self.vector_space.predict_perception(
+                vs_tokens, front_cam_feats=feats[:, 0], front_rgb=front_hr_t
             )
-        else:
-            vs_tokens = self.vector_space.encode_single_frame(
-                feats,
-                self._cached_rays,
-                return_attn=False,
-                nav_map=nav_t,
-                T_curr_from_prev=T_rel,
-                use_streaming_temporal=True,
-            )
-            cam_attn = None
-
-        perc_out = self.vector_space.predict_perception(
-            vs_tokens, front_cam_feats=feats[:, 0], front_rgb=front_hr_t
-        )
         t_perc = (time.perf_counter() - t0) * 1000.0
 
         t1 = time.perf_counter()
-        route_t = torch.from_numpy(route_waypoints).unsqueeze(0).to(self.device, dtype=self.amp_dtype)
-        speed_t = torch.tensor([[ego_speed]], device=self.device, dtype=self.amp_dtype)
-        policy_ctx = torch.cat([vs_tokens, perc_out["semantic_tokens"]], dim=1)
-        pred = self.policy(
-            policy_ctx,
-            route_t,
-            speed_t,
-            num_vs_tokens=vs_tokens.shape[1],
-            return_attn=return_xai,
-        )
+        route_t = torch.from_numpy(route_waypoints).unsqueeze(0).to(self.device, dtype=in_dtype)
+        speed_t = torch.tensor([[ego_speed]], device=self.device, dtype=in_dtype)
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16):
+            policy_ctx = torch.cat([vs_tokens, perc_out["semantic_tokens"]], dim=1)
+            pred = self.policy(
+                policy_ctx,
+                route_t,
+                speed_t,
+                num_vs_tokens=vs_tokens.shape[1],
+                return_attn=return_xai,
+            )
 
         wps = pred["waypoints"][0].float().cpu().numpy()
         raw_tgt_speed = float(pred["target_speed"][0, 0].float().cpu().item())

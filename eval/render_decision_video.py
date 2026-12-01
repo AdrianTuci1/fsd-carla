@@ -263,14 +263,15 @@ def _draw_bev_panel(
         sx_p = panel_w / float(max(1, g_w - 1))
         sy_p = panel_h / float(max(1, g_h - 1))
 
-        # Crosswalks: morphological clean + rotated bounding-box zebra bars
-        cw_raw = (up_sem[7] > 0.50).astype(np.uint8)
+        # Crosswalks: morphological clean + road-masked contours to eliminate side zebra artifacts
+        cw_raw = ((up_sem[7] > 0.62).astype(np.uint8) & clean_road)
         cw_raw = cv2.morphologyEx(cw_raw, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         cw_raw = cv2.morphologyEx(cw_raw, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
         cw_cnts, _ = cv2.findContours(cw_raw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cw_clean = np.zeros_like(cw_raw)
         for cwc in cw_cnts:
-            if cv2.contourArea(cwc) >= 160.0:
+            area_cw = cv2.contourArea(cwc)
+            if 180.0 <= area_cw <= 12000.0:
                 cv2.fillPoly(cw_clean, [cv2.approxPolyDP(cwc, 2.0, True)], 1)
         if cw_clean.any():
             zebra = ((np.arange(panel_h)[:, None] // 7) % 2 == 0).astype(np.uint8)
@@ -278,9 +279,11 @@ def _draw_bev_panel(
             cw_tint[(cw_clean & zebra) > 0] = (205, 238, 255)
             canvas = cv2.addWeighted(canvas, 0.40, cw_tint, 0.60, 0.0)
 
-        # Dashed white lanes on native 256x256 -> smooth anti-aliased polylines (no pixel grid crosshatch!)
+        road_small = cv2.resize(cv2.dilate(clean_road, np.ones((15, 15), np.uint8)), (g_w, g_h), interpolation=cv2.INTER_NEAREST)
+
+        # Dashed white lanes on native 256x256 -> smooth anti-aliased polylines (road-masked)
         d_bin = (cv2.GaussianBlur(pred_sem_probs[5].astype(np.float32), (3, 3), 0.6) >= 0.48).astype(np.uint8)
-        d_bin = cv2.morphologyEx(d_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        d_bin = cv2.morphologyEx(d_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) & (road_small > 0).astype(np.uint8)
         d_cnts, _ = cv2.findContours(d_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for dc in d_cnts:
             if cv2.arcLength(dc, False) < 12.0:
@@ -291,10 +294,10 @@ def _draw_bev_panel(
             if len(pts_p) >= 2:
                 _draw_dashed_polyline(canvas, pts_p, (215, 228, 245), thickness=2, dash_px=10, gap_px=8)
 
-        # Solid yellow lines -> smooth anti-aliased polylines via minAreaRect spine / approxPolyDP
+        # Solid yellow lines -> smooth anti-aliased polylines via minAreaRect spine / approxPolyDP (road-masked)
         s_bin = (cv2.GaussianBlur(pred_sem_probs[6].astype(np.float32), (3, 3), 0.6) >= 0.50).astype(np.uint8)
         s_bin = cv2.morphologyEx(s_bin, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-        s_bin = cv2.morphologyEx(s_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        s_bin = cv2.morphologyEx(s_bin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) & (road_small > 0).astype(np.uint8)
         s_cnts, _ = cv2.findContours(s_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         for sc in s_cnts:
             if cv2.arcLength(sc, False) < 16.0:
@@ -307,19 +310,19 @@ def _draw_bev_panel(
 
     # 1c. Elevated 3D Voxel Occupancy overlay (Z > 0.5m bins 1..7, noise-filtered clusters only)
     if pred_vox_probs is not None and pred_vox_probs.shape[0] >= 2:
-        elev_raw = (pred_vox_probs[1:].max(axis=0) > 0.55).astype(np.uint8)
+        elev_raw = (pred_vox_probs[1:].max(axis=0) > 0.60).astype(np.uint8)
         elev_raw = cv2.morphologyEx(elev_raw, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
         n_v, v_lbls, v_stats, _ = cv2.connectedComponentsWithStats(elev_raw, connectivity=8)
         clean_vox = np.zeros_like(elev_raw)
         for vi in range(1, n_v):
-            if int(v_stats[vi, cv2.CC_STAT_AREA]) >= 4:
+            if int(v_stats[vi, cv2.CC_STAT_AREA]) >= 8:
                 clean_vox[v_lbls == vi] = 1
         if clean_vox.any():
             up_vox = cv2.resize(clean_vox, (panel_w, panel_h), interpolation=cv2.INTER_LINEAR)
             vox_m = (up_vox > 0.5).astype(np.uint8)
             vox_tint = canvas.copy()
             vox_tint[vox_m > 0] = (75, 165, 230)
-            canvas = cv2.addWeighted(canvas, 0.80, vox_tint, 0.20, 0.0)
+            canvas = cv2.addWeighted(canvas, 0.86, vox_tint, 0.14, 0.0)
             vcnts, _ = cv2.findContours(vox_m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(canvas, vcnts, -1, (130, 225, 255), 1, lineType=cv2.LINE_AA)
 
@@ -327,7 +330,7 @@ def _draw_bev_panel(
     layer_specs = [
         (2, 0.50, 45.0, (235, 145, 30), (255, 195, 95)),    # Obstacles: amber
         (0, 0.50, 60.0, (205, 45, 55), (255, 110, 115)),    # Vehicles: red
-        (1, 0.52, 16.0, (215, 45, 205), (255, 135, 245)),   # Pedestrians: magenta
+        (1, 0.62, 20.0, (215, 45, 205), (255, 135, 245)),   # Pedestrians: magenta
     ]
     if c_sem >= 5:
         layer_specs.insert(0, (4, 0.48, 35.0, (255, 115, 25), (255, 210, 120)))  # Work zone: bright orange
@@ -343,7 +346,7 @@ def _draw_bev_panel(
                 bw = max(1, int(stats[li, cv2.CC_STAT_WIDTH]))
                 bh = max(1, int(stats[li, cv2.CC_STAT_HEIGHT]))
                 aspect = max(bw / bh, bh / bw)
-                if min_area <= area <= 1000 and aspect <= 3.5:
+                if min_area <= area <= 450 and aspect <= 3.5:
                     filtered_ped[lbls == li] = 1
             mask = filtered_ped
         cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -671,7 +674,7 @@ def render_cockpit_frame(
         f"FSD CARLA | {scenario_title} [{split_tag}]",
         (16, 35),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.72,
+        0.60,
         (240, 245, 255),
         2,
     )

@@ -121,31 +121,40 @@ class SimpleBEVProjector(nn.Module):
         else:
             self._last_depth_logits = None
 
-        bn = b * n_cam
-        feats_flat = feats_low.reshape(bn, self.lift_channels, hf, wf)
-        g_all = (
-            self.proj_grid[:n_cam]
-            .unsqueeze(0)
-            .expand(b, -1, -1, -1, -1, -1)
-            .reshape(bn, self.nz * g, g, 2)
-            .to(dtype=cam_feats.dtype)
-        )
-        s_all = F.grid_sample(
-            feats_flat, g_all, mode="bilinear", padding_mode="zeros", align_corners=True
-        ).reshape(b, n_cam, self.lift_channels, self.nz, g, g)
-        v_all = self.proj_valid[:n_cam].view(1, n_cam, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
-        if depth_probs is not None:
-            d_s = F.grid_sample(
-                depth_probs.reshape(bn, self.depth_bins, hf, wf),
-                g_all,
-                mode="bilinear",
-                padding_mode="zeros",
-                align_corners=True,
-            ).reshape(b, n_cam, self.depth_bins, self.nz, g, g)
-            idx = self.proj_depth_bin[:n_cam].view(1, n_cam, 1, self.nz, g, g).expand(b, n_cam, 1, self.nz, g, g)
-            w_d = torch.gather(d_s, 2, idx).clamp(0.0, 1.0)
-            v_all = v_all * (0.25 + 1.5 * w_d)
-        weighted = (s_all * v_all).sum(dim=1)
+        # Chunk batch slices so grid_sample stays well below cuDNN INT32 element limit
+        chunk_b = 16
+        weighted_chunks = []
+        v_base = self.proj_valid[:n_cam].view(1, n_cam, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
+        for bs in range(0, b, chunk_b):
+            be = min(b, bs + chunk_b)
+            cb = be - bs
+            cbn = cb * n_cam
+            f_chunk = feats_low[bs:be].reshape(cbn, self.lift_channels, hf, wf).contiguous()
+            g_chunk = (
+                self.proj_grid[:n_cam]
+                .unsqueeze(0)
+                .expand(cb, -1, -1, -1, -1, -1)
+                .reshape(cbn, self.nz * g, g, 2)
+                .to(dtype=cam_feats.dtype)
+                .contiguous()
+            )
+            s_c = F.grid_sample(
+                f_chunk, g_chunk, mode="bilinear", padding_mode="zeros", align_corners=True
+            ).reshape(cb, n_cam, self.lift_channels, self.nz, g, g)
+            v_c = v_base
+            if depth_probs is not None:
+                d_s = F.grid_sample(
+                    depth_probs[bs:be].reshape(cbn, self.depth_bins, hf, wf).contiguous(),
+                    g_chunk,
+                    mode="bilinear",
+                    padding_mode="zeros",
+                    align_corners=True,
+                ).reshape(cb, n_cam, self.depth_bins, self.nz, g, g)
+                idx = self.proj_depth_bin[:n_cam].view(1, n_cam, 1, self.nz, g, g).expand(cb, n_cam, 1, self.nz, g, g)
+                w_d = torch.gather(d_s, 2, idx).clamp(0.0, 1.0)
+                v_c = v_c * (0.25 + 1.5 * w_d)
+            weighted_chunks.append((s_c * v_c).sum(dim=1))
+        weighted = torch.cat(weighted_chunks, dim=0)
 
         denom = self.proj_valid[:n_cam].sum(dim=0).clamp(min=1.0).view(1, 1, self.nz, g, g).to(dtype=cam_feats.dtype)
         bev_3d = weighted / denom
@@ -313,7 +322,7 @@ class TrafficLightHazardHead(nn.Module):
             tl_pooled = tl_map.amax(dim=(-2, -1)) * 0.65 + tl_map.mean(dim=(-2, -1)) * 0.35
             tl_grid = F.adaptive_max_pool2d(tl_map, (6, 16)) * 0.6 + F.adaptive_avg_pool2d(tl_map, (6, 16)) * 0.4
             kv_list.append(tl_grid.flatten(2).transpose(1, 2))
-            tl_hm_peak = tl_2d_logits.amax(dim=(-2, -1))
+            tl_hm_peak = torch.sigmoid(tl_2d_logits).amax(dim=(-2, -1))
         else:
             tl_pooled = torch.zeros(b, vs_tokens.shape[-1], device=vs_tokens.device, dtype=vs_tokens.dtype)
             tl_2d_logits = torch.zeros(b, 3, 8, 16, device=vs_tokens.device, dtype=vs_tokens.dtype)
@@ -412,7 +421,7 @@ class BEVTemporalFusion(nn.Module):
             self._prev_bev = curr_bev.detach()
             return curr_bev
         fused = self.fuse_pair(self._prev_bev.to(curr_bev.dtype), curr_bev, T_curr_from_prev)
-        self._prev_bev = fused.detach()
+        self._prev_bev = curr_bev.detach()
         return fused
 
 
@@ -475,7 +484,7 @@ def _bev_focal_plus_dice_loss(
 
     pos_bce = (bce * pos_mask).sum(dim=(0, 2, 3)) / pos_cnt.clamp(min=1.0)
     neg_focal = ((probs ** gamma) * bce * neg_mask).sum(dim=(0, 2, 3)) / neg_cnt.clamp(min=1.0)
-    focal_per_ch = 0.35 * pos_bce * present + 2.0 * neg_focal
+    focal_per_ch = 0.25 * pos_bce * present + 3.5 * neg_focal
 
     p_flat = probs.flatten(2)
     t_flat = targets.flatten(2)
@@ -766,7 +775,7 @@ class VectorSpaceEncoder(nn.Module):
             vox_loss = torch.zeros((), device=device, dtype=vox_logits.dtype)
 
         gt_tl = batch["traffic_light_state"].to(device=device, dtype=torch.long)
-        tl_weights = torch.tensor([1.0, 2.5, 4.5, 6.0], device=device, dtype=perc_out["tl_logits"].dtype)
+        tl_weights = torch.tensor([1.0, 1.8, 2.5, 2.5], device=device, dtype=perc_out["tl_logits"].dtype)
         tl_loss = F.cross_entropy(perc_out["tl_logits"], gt_tl, weight=tl_weights, label_smoothing=0.03)
 
         gt_tl_dist = batch["traffic_light_dist"].to(device=device, dtype=perc_out["tl_dist"].dtype)

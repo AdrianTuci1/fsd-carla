@@ -472,6 +472,45 @@ def collect_v4_parallel(total_episodes: int = 120, num_workers: int = 3) -> list
 
 @app.function(
     image=carla_image,
+    gpu=["A100-80GB", "L40S", "A100"],
+    cpu=12,
+    memory=49152,
+    volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
+    secrets=[wandb_secret],
+    timeout=60 * 90,
+)
+def polish_v4_perception(
+    warm_start_name: str = "policy_v4_perc.pt",
+    output_ckpt_name: str = "policy_v4_perc_v2.pt",
+    epochs: int = 4,
+    batch_size: int = 48,
+    lr: float = 1.5e-4,
+) -> dict:
+    """Fast 4-epoch BF16 polish fixing TL RED false positives, bounding 2D peaks & sharpening lateral policy."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from training.train_v4_pipeline import train_v4_perception
+
+    summary = train_v4_perception(
+        "/data/ue58_v4_dataset",
+        f"/checkpoints/policy/{output_ckpt_name}",
+        "/checkpoints/v4_training/v4_perception_metrics_v2.json",
+        config_path="configs/train_policy_v4.yaml",
+        mmap_cache_dir="/tmp/v4_mmap",
+        warm_start_ckpt=f"/checkpoints/policy/{warm_start_name}",
+        epochs_override=epochs,
+        lr_override=lr,
+        batch_size_override=batch_size,
+    )
+    ckpt_vol.commit()
+    print("V4 PERCEPTION POLISH DONE:", {k: v for k, v in summary.items() if k != "history"}, flush=True)
+    return summary
+
+
+@app.function(
+    image=carla_image,
     gpu=["L40S", "A100", "A10G"],
     cpu=10,
     memory=32768,
@@ -479,7 +518,7 @@ def collect_v4_parallel(total_episodes: int = 120, num_workers: int = 3) -> list
     secrets=[wandb_secret],
     timeout=60 * 120,
 )
-def run_v4_dagger_ppo(perc_ckpt_name: str = "policy_v4_perc.pt") -> dict:
+def run_v4_dagger_ppo(perc_ckpt_name: str = "policy_v4_perc_v2.pt") -> dict:
     """Run V4 Stage 3 balanced DAgger + KL-regularized PPO inside live CARLA 1.0 (UE 5.8)."""
     import sys
 
@@ -494,6 +533,8 @@ def run_v4_dagger_ppo(perc_ckpt_name: str = "policy_v4_perc.pt") -> dict:
             "/checkpoints/policy/policy_v4_dagger.pt",
             "/checkpoints/policy/policy_v4_rl.pt",
             config_path="configs/train_policy_v4.yaml",
+            skip_dagger_if_exists=False,
+            commit_fn=ckpt_vol.commit,
         )
     ckpt_vol.commit()
     return res
@@ -522,7 +563,7 @@ def run_v4_eval_and_reel() -> dict:
         for p in (
             Path("/checkpoints/policy/policy_v4_rl.pt"),
             Path("/checkpoints/policy/policy_v4_dagger.pt"),
-            Path("/checkpoints/policy/policy_v4_perc.pt"),
+            Path("/checkpoints/policy/policy_v4_perc_v2.pt"),
         )
         if p.is_file()
     ]

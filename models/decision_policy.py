@@ -261,7 +261,10 @@ class DecisionPolicy(nn.Module):
         if self.mode == "transformer":
             wp_q = self.wp_queries.expand(b, -1, -1)
             pred_wp, pred_speed, pred_stop = self._run_decoder(wp_q, context, cond_vec)
-            wp_loss = F.smooth_l1_loss(pred_wp, gt_waypoints, beta=0.5)
+            wp_loss = (
+                F.smooth_l1_loss(pred_wp[..., 0], gt_waypoints[..., 0], beta=0.5)
+                + 2.5 * F.smooth_l1_loss(pred_wp[..., 1], gt_waypoints[..., 1], beta=0.5)
+            )
             accel = pred_wp[:, 2:, :] - 2.0 * pred_wp[:, 1:-1, :] + pred_wp[:, :-2, :]
             smooth_loss = (accel ** 2).mean()
         else:

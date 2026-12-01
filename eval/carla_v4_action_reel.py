@@ -264,9 +264,9 @@ def evaluate_v4_30routes_and_action_reel(
                 )
                 all_fps.append(1000.0 / max(ctrl["perception_ms"] + ctrl["policy_pid_ms"], 0.1))
 
-                if ctrl["safety_reason"] == "RED_LIGHT" and sample.ego_speed_mps < 0.8:
+                if ctrl["safety_reason"] == "RED_LIGHT" and int(sample.traffic_light_state) == 3 and sample.ego_speed_mps < 0.8:
                     stopped_at_red = True
-                if stopped_at_red and ctrl["safety_reason"] == "CLEAR" and sample.ego_speed_mps > 2.5 and red_lights == 0:
+                if stopped_at_red and ctrl["safety_reason"] == "CLEAR" and int(sample.traffic_light_state) in (0, 1) and sample.ego_speed_mps > 2.5 and red_lights == 0:
                     red_stop_green_go = True
                     event_frame = step_i
                 if ctrl["safety_reason"] == "PEDESTRIAN_IN_PATH":
@@ -292,8 +292,8 @@ def evaluate_v4_30routes_and_action_reel(
                         pred_waypoints=ctrl["waypoints"], raw_target_speed=ctrl["target_speed"],
                         tl_probs=ctrl["tl_probs"], tl_dist_m=ctrl["tl_dist_m"],
                         safe_out=safe_out, cmd=cmd, lookahead_pt=la_pt,
-                        scenario_title=f"FSD-CARLA V4 | R{r_idx + 1}/{num_routes} ({tw} {w_name})",
-                        split_tag="Stride-4 Vision-Only",
+                        scenario_title=f"V4 | R{r_idx + 1}/{num_routes} {tw} {w_name}",
+                        split_tag="Stride-4",
                         time_s=float(step_i) / 10.0, total_s=150.0,
                         front_rgb_hr=front_hr, sign_probs=ctrl["sign_probs"], sign_dist_m=ctrl["sign_dist_m"],
                         pred_vox_probs=sm_vox,
