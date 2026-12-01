@@ -18,12 +18,24 @@ End-to-end modular vision-only autonomous driving system combining **closed-loop
 
 | Metric | V3 Baseline (`Town10HD`, 12 routes) | V4 Stride-4 Final (`Town10HD` + `Town15`, 30 routes) |
 | :--- | :--- | :--- |
-| **Mean Driving Score** | `30.33` | **`32.78`** (top routes: `95.6`, `95.4`, `95.4`) |
-| **Mean Route Completion** | `32.76%` | **`44.92%`** (**7 routes completed** at `95.1%–95.6%`) |
-| **Collisions / km** | `3.15` | **`1.32`** (`-58%`, 7 total across 30 routes) |
-| **Pedestrian Collisions / Crosswalk Yields** | — | **`0` collisions** · **`7/8` (`87.5%`)** clean yields |
+| **Mean Driving Score** | `30.33` | **`32.78`** *(top 3 routes: `95.6`, `95.4`, `95.4`)* |
+| **Mean Route Completion** | `32.76%` | **`44.92%`** |
+| **Route Terminations (30 routes)** | — | **`7/30` completed** (`95.1%–95.6%`) · `1` `max_steps` · **`15/30` `stuck`** · `3` vehicle col · `4` static col |
+| **Collisions / km & Total Collisions** | `3.15` | **`1.32` / km** (`-58%`, **`7` total**: `3` vehicle, `4` static) |
+| **Pedestrian Collisions / Crosswalk Yields** | — | **`0` collisions** · **`7/8` (`87.5%`)** clean crosswalk yields |
+| **Red Light / Solid Lane Infractions** | — | **`15` red-light** · **`87` solid-lane** (across 30 routes) |
 | **Control Throughput** | `42.0 FPS` (`FP16`) | **`30.9 FPS`** (`BF16` Stride-4 + BEVDepth) |
-| **Offline Perception (24,837 UE 5.8 frames across `Town10HD`, `Town15`, `Town12`)** | `82.6%` TL acc | **`93.36%` TL Acc** · **`94.22%` RED Prec** (`85.52%` Rec, `89.66%` F1)<br>`63.34%` Road IoU (`69.41%` peak) · `59.74%` 3D Voxel IoU (`66.31%` peak) · `32.90%` Veh IoU (`37.68%` peak) · `21.24% / 17.48% / 24.66%` Solid/Dashed/Crosswalk IoU |
+
+### Offline Perception Metrics (2,936 Validation Windows from 24,837 UE 5.8 Multi-Town Frames)
+
+- **Traffic Lights (`policy_v4_perc_v2.pt` -> `policy_v4_best.pt`)**: Accuracy **`93.36%`** · RED Precision **`94.22%`** · RED Recall **`85.52%`** · RED F1 **`89.66%`**
+- **BEV & 3D Voxels (`policy_v4_perc_v2.pt`, with Stage 2 Ep 1–12 peaks)**: Drivable Road IoU **`63.34%`** *(`69.41%` peak)* · 3D Voxel IoU **`59.74%`** *(`66.31%` peak)* · Vehicle IoU **`32.90%`** *(`37.68%` peak)* · Construction **`25.82%`** · Crosswalk **`24.66%`** · Solid Lane **`21.24%`** *(`25.96%` peak)* · Dashed Lane **`17.48%`** *(`23.46%` peak)*
+- **Pedestrians & Trajectory**: Pixel-level Pedestrian Recall **`39.71%`** / Precision **`0.70%`** @ 0.45 *(Stage 2 Ep 8 peak: `22.91%` precision / `10.26%` IoU)* · Offline Trajectory ADE **`0.92 m`** *(`0.38–0.58 m` closed-loop with DAgger on straight/curved roads)*
+
+### Known Limitations (V4)
+
+- **Static parked roadside vehicles**: In CARLA 1.0 (UE 5.8), parked roadside cars/vans are static map environment objects rather than actors in `self._npc_vehicles`, so dynamic BEV vehicle labels treat them as background rather than vehicles. *(Next fix: include `world.get_environment_objects` vehicle bounding boxes in static BEV targets.)*
+- **Remaining red-light infractions (`15 / 30 routes`)**: Caused by the remaining `~14.5%` missed RED frames (`85.52%` recall under heavy rain/sunset/oblique intersections) combined with the strict `SafetyShield` threshold (`red_light_prob_thresh=0.65`, `24 m` horizon, `2.6 m/s²` braking cap) tuned to eliminate false stops on open roads.
 
 ---
 
