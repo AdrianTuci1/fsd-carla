@@ -50,20 +50,40 @@ def test_engine_xai_and_replay_backend() -> None:
     assert len(chunk["frames"]) == 8
     assert chunk["frames"][0].shape == (288, 512, 3)
 
+    rv = engine.generate_reality_view(
+        rgb_6cam=frame.rgb_6cam,
+        calibs=frame.calibs,
+        waypoints_ego=ctrl["waypoints"],
+        theta_rad=1.5,
+        pitch_deg=-65.0,
+        radius=14.0,
+        steer=ctrl["steer"],
+        brake=ctrl["brake"],
+        target_speed=ctrl["target_speed"],
+        ego_pose_4x4=frame.ego_pose_4x4,
+        depth_6cam=frame.depth_6cam,
+    )
+    assert rv["frame"].shape == (288, 512, 3)
+    assert rv["fps"] > 0.0
+
 
 def test_fastapi_endpoints_and_websocket_xai_stream(monkeypatch) -> None:
     monkeypatch.setenv("SIM_BACKEND", "synthetic")
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
         assert client.get("/readyz").status_code == 200
-        assert "Reality View" in client.get("/").text
+        assert "DashSplat 3-DOF Reality View" in client.get("/").text
 
         with client.websocket_connect("/ws/stream") as ws:
-            ws.send_json({"theta_rad": 1.25, "show_xai": True})
+            ws.send_json({"theta_rad": 1.25, "pitch_deg": -45.0, "radius": 13.5, "show_xai": True, "action": "seek", "frame_idx": 5})
             msg = ws.receive_json()
             assert "reality_b64" in msg and len(msg["reality_b64"]) > 100
+            assert "front_b64" in msg and len(msg["front_b64"]) > 100
             assert "cams_b64" in msg and len(msg["cams_b64"]) > 100
             assert "bev_b64" in msg and len(msg["bev_b64"]) > 50
+            assert msg["frame_idx"] == 5
+            assert abs(msg["pitch_deg"] - (-45.0)) < 1e-3
+            assert abs(msg["radius"] - 13.5) < 1e-3
             assert msg["xai"]["tl_state"] in ("NONE", "GREEN", "YELLOW", "RED")
             assert len(msg["xai"]["top_policy_anchors"]) == 10
             assert len(msg["waypoints"]) == 8

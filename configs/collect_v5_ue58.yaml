@@ -1,0 +1,35 @@
+# Unified FSD v15 V5 CARLA 1.0 (UE 5.8) Dataset Collection Config (RunPod)
+dataset_dir: /workspace/datasets/ue58_v5_dataset
+total_episodes: 200
+steps_per_ep: 240
+fixed_delta_s: 0.1
+towns:
+  - Town10HD
+  - Town15
+  - Town12
+  - Town03_Opt
+  - Town04_Opt
+  - Town05_Opt
+
+sensors_yaml: configs/sensors.yaml
+drone_cam:
+  enable: true
+  hw: [448, 768]
+  # Virtual distant drone chase-cam strictly for supervised Reality View V2 ground-truth
+  pose_xyz_pitch_fov: [-13.5, 0.0, 7.2, -21.0, 78.0]
+  jpg_quality: 90
+
+ego_cams:
+  hw: [288, 512]
+  front_hr_hw: [576, 1024]
+  jpg_quality: 85
+  enable_depth: true
+
+weather_presets:
+  - ClearNoon
+  - WetNoon
+  - ClearSunset
+  - HardRainSunset
+  - ClearNight
+  - WetCloudyNight
+  - HardRainNight

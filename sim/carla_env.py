@@ -244,6 +244,7 @@ class CarlaServerProcess:
         candidates = (
             self.carla_root,
             "/workspace",
+            "/workspace/carla_ue58",
             os.getcwd(),
             "/home/carla",
             "/home/carla/CARLA",
@@ -377,6 +378,9 @@ class CarlaClosedLoopEnv:
         image_hw: tuple[int, int] = (288, 512),
         client_timeout_s: float = 120.0,
         enable_depth: bool = False,
+        enable_drone_cam: bool = False,
+        drone_cam_hw: tuple[int, int] = (448, 768),
+        drone_cam_pose: tuple[float, float, float, float, float] = (-13.5, 0.0, 7.2, -21.0, 78.0),
     ) -> None:
         import carla  # type: ignore
 
@@ -389,6 +393,9 @@ class CarlaClosedLoopEnv:
         self.front_hr_hw = front_hr_hw
         self.image_hw = image_hw
         self.enable_depth = bool(enable_depth)
+        self.enable_drone_cam = bool(enable_drone_cam)
+        self.drone_cam_hw = (int(drone_cam_hw[0]), int(drone_cam_hw[1]))
+        self.drone_cam_pose = tuple(float(v) for v in drone_cam_pose)
         self.calibs, _ = load_sensor_rig(sensors_yaml, preset="bench2drive_6cam")
 
         with open(sensors_yaml, "r", encoding="utf-8") as fp:
@@ -422,6 +429,7 @@ class CarlaClosedLoopEnv:
         self._walker_controllers: list = []
         self._cam_queues: list[queue.Queue] = []
         self._depth_queues: list[queue.Queue] = []
+        self._drone_queue: queue.Queue | None = None
         self._col_queue: queue.Queue = queue.Queue()
         self._lane_queue: queue.Queue = queue.Queue()
 
@@ -586,6 +594,7 @@ class CarlaClosedLoopEnv:
         self._ego = None
         self._cam_queues.clear()
         self._depth_queues.clear()
+        self._drone_queue = None
         while not self._col_queue.empty():
             self._col_queue.get_nowait()
         while not self._lane_queue.empty():
@@ -651,6 +660,23 @@ class CarlaClosedLoopEnv:
                 dcam.listen(dq.put)
                 self._depth_queues.append(dq)
                 self._sensors.append(dcam)
+
+        if self.enable_drone_cam:
+            dx, dy, dz, dpitch, dfov = self.drone_cam_pose
+            dr_bp = bp_lib.find("sensor.camera.rgb")
+            dr_bp.set_attribute("image_size_x", str(self.drone_cam_hw[1]))
+            dr_bp.set_attribute("image_size_y", str(self.drone_cam_hw[0]))
+            dr_bp.set_attribute("fov", str(dfov))
+            dr_bp.set_attribute("sensor_tick", str(self.fixed_delta_s))
+            dr_tf = self.carla.Transform(
+                self.carla.Location(x=dx, y=-dy, z=dz),
+                self.carla.Rotation(pitch=dpitch, yaw=0.0, roll=0.0),
+            )
+            dr_cam = self.world.spawn_actor(dr_bp, dr_tf, attach_to=self._ego)
+            dq_rgb: queue.Queue = queue.Queue()
+            dr_cam.listen(dq_rgb.put)
+            self._drone_queue = dq_rgb
+            self._sensors.append(dr_cam)
 
         col_bp = bp_lib.find("sensor.other.collision")
         col_sensor = self.world.spawn_actor(col_bp, self.carla.Transform(), attach_to=self._ego)
@@ -792,9 +818,34 @@ class CarlaClosedLoopEnv:
         frame_id = self.world.get_snapshot().frame
         rgb_6cam, front_hr = self._read_synced_cameras(frame_id)
         depth_low = self._read_synced_depths(frame_id)
-        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=0.0, depth_6cam_low=depth_low)
+        drone_rgb = self._read_synced_drone(frame_id)
+        sample, metrics = self._build_frame_and_metrics(
+            rgb_6cam, front_hr, steer_delta=0.0, depth_6cam_low=depth_low, drone_rgb=drone_rgb
+        )
         info = {"metrics": metrics, "route_length_m": float(self._cum_dist[-1])}
         return sample, info
+
+    @staticmethod
+    def _drain_rgb_queue(q: queue.Queue, target_frame: int) -> np.ndarray:
+        raw = None
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            item = q.get(timeout=5.0)
+            if item.frame >= target_frame:
+                raw = item
+                break
+        if raw is None:
+            raise TimeoutError(f"Timed out waiting for CARLA RGB frame >= {target_frame}")
+        arr = np.frombuffer(raw.raw_data, dtype=np.uint8).reshape((raw.height, raw.width, 4))
+        return arr[:, :, [2, 1, 0]].copy()  # BGRA -> RGB
+
+    def _read_synced_drone(self, target_frame: int) -> np.ndarray | None:
+        if not self.enable_drone_cam or self._drone_queue is None:
+            return None
+        rgb = self._drain_rgb_queue(self._drone_queue, target_frame)
+        if (rgb.shape[0], rgb.shape[1]) != self.drone_cam_hw:
+            rgb = cv2.resize(rgb, (self.drone_cam_hw[1], self.drone_cam_hw[0]), interpolation=cv2.INTER_AREA)
+        return rgb
 
     def _read_synced_depths(self, target_frame: int) -> np.ndarray | None:
         """Drain optional 6-cam depth queues at 72x128 and decode metric meters [6, 72, 128]."""
@@ -821,15 +872,7 @@ class CarlaClosedLoopEnv:
         front_hr = None
         h, w = self.image_hw
         for idx, q in enumerate(self._cam_queues):
-            raw = None
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                item = q.get(timeout=5.0)
-                if item.frame >= target_frame:
-                    raw = item
-                    break
-            arr = np.frombuffer(raw.raw_data, dtype=np.uint8).reshape((raw.height, raw.width, 4))
-            rgb = arr[:, :, [2, 1, 0]].copy()  # BGRA -> RGB
+            rgb = self._drain_rgb_queue(q, target_frame)
             if idx == 0:
                 if (rgb.shape[0], rgb.shape[1]) != self.front_hr_hw:
                     front_hr = cv2.resize(rgb, (self.front_hr_hw[1], self.front_hr_hw[0]), interpolation=cv2.INTER_AREA)
@@ -1063,6 +1106,7 @@ class CarlaClosedLoopEnv:
         front_hr: np.ndarray,
         steer_delta: float,
         depth_6cam_low: np.ndarray | None = None,
+        drone_rgb: np.ndarray | None = None,
     ) -> tuple[FrameSample, StepMetrics]:
         ego_tf = self._ego.get_transform()
         T_world_from_ego, speed, _ = self._ego_pose_and_vel()
@@ -1197,6 +1241,7 @@ class CarlaClosedLoopEnv:
             nav_command=4,
             metadata={
                 "front_rgb_hr": front_hr,
+                "drone_rgb": drone_rgb,
                 "metrics": metrics,
                 "map_bev": map_bev,
                 "depth_6cam_low": depth_6cam_low,
@@ -1226,7 +1271,10 @@ class CarlaClosedLoopEnv:
         frame_id = self.world.get_snapshot().frame
         rgb_6cam, front_hr = self._read_synced_cameras(frame_id)
         depth_low = self._read_synced_depths(frame_id)
-        sample, metrics = self._build_frame_and_metrics(rgb_6cam, front_hr, steer_delta=steer_delta, depth_6cam_low=depth_low)
+        drone_rgb = self._read_synced_drone(frame_id)
+        sample, metrics = self._build_frame_and_metrics(
+            rgb_6cam, front_hr, steer_delta=steer_delta, depth_6cam_low=depth_low, drone_rgb=drone_rgb
+        )
         reward = compute_closed_loop_reward(metrics)
         info = {"metrics": metrics, "route_length_m": float(self._cum_dist[-1])}
         return sample, reward, bool(metrics.terminated), info

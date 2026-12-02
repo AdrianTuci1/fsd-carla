@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 import cv2
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from inference.engine import AutonomousDrivingEngine
@@ -23,15 +24,19 @@ def get_runtime() -> tuple[AutonomousDrivingEngine, object]:
     """Lazily initialize inference engine and simulation backend (Cloud Run cold-start safe)."""
     if "engine" not in _STATE:
         policy_ckpt = os.getenv("POLICY_CKPT")
+        sana_ckpt = os.getenv("SANA_CKPT")
         dit_ckpt = os.getenv("DIT_CKPT")
         _STATE["engine"] = AutonomousDrivingEngine(
             policy_ckpt=policy_ckpt,
+            sana_ckpt=sana_ckpt,
             dit_ckpt=dit_ckpt,
             use_tiny_stub=(policy_ckpt is None),
         )
         _STATE["backend"] = create_sim_backend()
         _STATE["current_frame"] = _STATE["backend"].reset(0)
         _STATE["theta_rad"] = 0.0
+        _STATE["pitch_deg"] = -19.0
+        _STATE["radius"] = 16.5
     return _STATE["engine"], _STATE["backend"]
 
 
@@ -44,6 +49,13 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Vision-Only Autonomous Driving & 360 Reality View", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _encode_jpeg_b64(rgb: np.ndarray, quality: int = 75) -> str:
@@ -103,6 +115,7 @@ def readyz() -> dict:
     return {
         "status": "ready",
         "device": str(engine.device),
+        "has_trained_sana": engine.has_trained_sana,
         "has_trained_dit": engine.has_trained_dit,
         "scenarios": backend.scenario_names,
     }
@@ -114,9 +127,12 @@ def api_status() -> JSONResponse:
     return JSONResponse(
         {
             "device": str(engine.device),
+            "has_trained_sana": engine.has_trained_sana,
             "has_trained_dit": engine.has_trained_dit,
             "scenarios": backend.scenario_names,
             "theta_rad": _STATE.get("theta_rad", 0.0),
+            "pitch_deg": _STATE.get("pitch_deg", -19.0),
+            "radius": _STATE.get("radius", 16.5),
         }
     )
 
@@ -139,14 +155,15 @@ async def ws_stream(websocket: WebSocket) -> None:
     await websocket.accept()
     engine, backend = get_runtime()
     theta_rad = float(_STATE.get("theta_rad", 0.0))
+    pitch_deg = float(_STATE.get("pitch_deg", -19.0))
+    radius = float(_STATE.get("radius", 16.5))
     auto_orbit = False
     paused = False
     show_xai = True
+    render_res = "480p"
     frame_sample = _STATE.get("current_frame") or backend.reset(0)
-    cached_chunk: list[np.ndarray] = []
-    chunk_cursor = 0
-    last_rv_ms = 0.0
-    last_ov_ms = 0.0
+    cached_ctrl: dict | None = None
+    dirty_frame = True
 
     try:
         while True:
@@ -157,52 +174,70 @@ async def ws_stream(websocket: WebSocket) -> None:
                     if "theta_rad" in msg:
                         theta_rad = float(msg["theta_rad"])
                         _STATE["theta_rad"] = theta_rad
-                        cached_chunk = []
+                    if "pitch_deg" in msg:
+                        pitch_deg = float(np.clip(float(msg["pitch_deg"]), -82.0, -6.0))
+                        _STATE["pitch_deg"] = pitch_deg
+                    if "radius" in msg:
+                        radius = float(np.clip(float(msg["radius"]), 4.5, 22.0))
+                        _STATE["radius"] = radius
                     if "auto_orbit" in msg:
                         auto_orbit = bool(msg["auto_orbit"])
                     if "paused" in msg:
                         paused = bool(msg["paused"])
                     if "show_xai" in msg:
                         show_xai = bool(msg["show_xai"])
-                    if msg.get("action") == "reset":
+                        dirty_frame = True
+                    if msg.get("render_res") in ("480p", "720p"):
+                        render_res = str(msg["render_res"])
+                        dirty_frame = True
+                    act = msg.get("action")
+                    if act in ("reset", "select_clip"):
                         engine.reset()
                         frame_sample = backend.reset(int(msg.get("clip_idx", 0)))
-                        cached_chunk = []
+                        _STATE["current_frame"] = frame_sample
+                        dirty_frame = True
+                    elif act == "seek":
+                        target_fi = int(msg.get("frame_idx", 0))
+                        if abs(target_fi - getattr(backend, "frame_idx", 0)) > 2:
+                            engine.reset()
+                        frame_sample = backend.seek(target_fi)
+                        _STATE["current_frame"] = frame_sample
+                        dirty_frame = True
                 except asyncio.TimeoutError:
                     break
 
-            if auto_orbit and not paused:
-                theta_rad = (theta_rad + 0.06) % (2.0 * np.pi)
-                cached_chunk = []
+            if auto_orbit:
+                theta_rad = (theta_rad + 0.05) % (2.0 * np.pi)
 
-            ctrl = engine.step_control(
-                rgb_6cam=frame_sample.rgb_6cam,
-                ego_pose_4x4=frame_sample.ego_pose_4x4,
-                route_waypoints=frame_sample.route_waypoints,
-                ego_speed=frame_sample.ego_speed_mps,
-                calibs=frame_sample.calibs,
-                return_xai=show_xai,
-            )
-
-            if not cached_chunk or chunk_cursor >= len(cached_chunk):
-                rv = engine.generate_reality_chunk(
+            if cached_ctrl is None or dirty_frame or not paused:
+                cached_ctrl = engine.step_control(
                     rgb_6cam=frame_sample.rgb_6cam,
-                    depth_6cam=frame_sample.depth_6cam,
+                    ego_pose_4x4=frame_sample.ego_pose_4x4,
+                    route_waypoints=frame_sample.route_waypoints,
+                    ego_speed=frame_sample.ego_speed_mps,
                     calibs=frame_sample.calibs,
-                    vector_tokens=ctrl["vector_tokens"],
-                    theta_rad=theta_rad,
-                    waypoints_ego=ctrl["waypoints"],
-                    steer=ctrl["steer"],
-                    brake=ctrl["brake"],
-                    target_speed=ctrl["target_speed"],
+                    return_xai=show_xai,
                 )
-                cached_chunk = rv["frames"]
-                chunk_cursor = 0
-                last_rv_ms = rv["reality_view_ms"]
-                last_ov_ms = rv["overlay_ms"]
+                dirty_frame = False
+            ctrl = cached_ctrl
 
-            rv_frame = cached_chunk[chunk_cursor]
-            chunk_cursor += 1
+            hd_render = ((720, 1280) if render_res == "720p" else (480, 854)) if (engine.has_trained_sana and engine.device.type == "cuda") else None
+            rv = engine.generate_reality_view(
+                rgb_6cam=frame_sample.rgb_6cam,
+                calibs=frame_sample.calibs,
+                waypoints_ego=ctrl["waypoints"],
+                theta_rad=theta_rad,
+                pitch_deg=pitch_deg,
+                radius=radius,
+                steer=ctrl["steer"],
+                brake=ctrl["brake"],
+                target_speed=ctrl["target_speed"],
+                ego_pose_4x4=frame_sample.ego_pose_4x4,
+                depth_6cam=frame_sample.depth_6cam,
+                render_hw=hd_render,
+            )
+            rv_frame = rv["frame"]
+            front_pip = cv2.resize(frame_sample.rgb_6cam[0], (320, 180), interpolation=cv2.INTER_AREA)
             cams_grid = _stitch_6cam_grid(
                 frame_sample.rgb_6cam, cam_attn_maps=ctrl["cam_attn_maps"], show_xai=show_xai
             )
@@ -211,8 +246,14 @@ async def ws_stream(websocket: WebSocket) -> None:
             ctrl_ms = ctrl["perception_ms"] + ctrl["policy_pid_ms"]
             payload = {
                 "clip_id": frame_sample.clip_id,
+                "clip_idx": int(getattr(backend, "clip_idx", 0)),
+                "scenarios": backend.scenario_names,
+                "frame_idx": int(getattr(backend, "frame_idx", frame_sample.frame_idx)),
+                "num_frames": int(getattr(backend, "num_frames", 1)),
                 "town": frame_sample.town,
                 "theta_rad": round(theta_rad, 4),
+                "pitch_deg": round(pitch_deg, 1),
+                "radius": round(radius, 2),
                 "speed_mps": round(frame_sample.ego_speed_mps, 2),
                 "target_speed_mps": round(ctrl["target_speed"], 2),
                 "steer": round(ctrl["steer"], 3),
@@ -234,11 +275,16 @@ async def ws_stream(websocket: WebSocket) -> None:
                 "latency": {
                     "perception_ms": round(ctrl["perception_ms"], 1),
                     "policy_pid_ms": round(ctrl["policy_pid_ms"], 1),
-                    "reality_view_ms": round(last_rv_ms, 1),
-                    "overlay_ms": round(last_ov_ms, 2),
+                    "reality_view_ms": round(rv["reality_view_ms"], 1),
+                    "overlay_ms": round(rv["overlay_ms"], 2),
+                    "reality_fps": round(rv["fps"], 1),
+                    "reality_mode": rv["mode"],
+                    "render_res": render_res,
+                    "vram_mb": rv.get("vram_mb", 0.0),
                     "control_fps": round(1000.0 / max(ctrl_ms, 1.0), 1),
                 },
-                "reality_b64": _encode_jpeg_b64(rv_frame, quality=80),
+                "reality_b64": _encode_jpeg_b64(rv_frame, quality=84),
+                "front_b64": _encode_jpeg_b64(front_pip, quality=80),
                 "cams_b64": _encode_jpeg_b64(cams_grid, quality=72),
                 "bev_b64": _encode_jpeg_b64(bev_rgb, quality=80),
             }
@@ -247,8 +293,9 @@ async def ws_stream(websocket: WebSocket) -> None:
             if not paused:
                 frame_sample = backend.step(ctrl["steer"], ctrl["throttle"], ctrl["brake"])
                 _STATE["current_frame"] = frame_sample
+                dirty_frame = True
 
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.016 if not paused else 0.03)
     except WebSocketDisconnect:
         return
 
@@ -258,178 +305,263 @@ _SPLIT_SCREEN_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FSD-CARLA | Vision-Only Autonomous Driving & 360 Reality View</title>
+<title>FSD-CARLA | DashSplat 3-DOF Reality View (SANA-SF)</title>
 <style>
-  :root { --bg: #0b0f17; --card: #131a26; --border: #243044; --accent: #38d7ff; --text: #e6edf7; --muted: #8b9bb4; }
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: Inter, system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { display: flex; justify-content: space-between; align-items: center; padding: 12px 20px; border-bottom: 1px solid var(--border); background: #0e141f; }
-  h1 { font-size: 16px; margin: 0; letter-spacing: 0.3px; }
-  .pills { display: flex; gap: 8px; align-items: center; }
-  .badge { background: rgba(56,215,255,0.14); color: var(--accent); padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
-  .badge.red { background: rgba(244,63,94,0.22); color: #fb7185; }
-  .badge.green { background: rgba(34,197,94,0.2); color: #4ade80; }
-  .badge.yellow { background: rgba(245,158,11,0.22); color: #fbbf24; }
-  .grid { display: grid; grid-template-columns: 1fr 1.35fr; gap: 14px; padding: 14px; height: calc(100vh - 54px); }
-  .col { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
-  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; min-height: 0; }
-  .panel-title { font-size: 12px; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; }
-  img.feed { width: 100%; border-radius: 8px; object-fit: contain; background: #070a10; user-select: none; -webkit-user-drag: none; }
-  #rv-img { cursor: grab; touch-action: none; flex: 1; max-height: 68vh; }
+  :root { --bg: #070a10; --glass: rgba(13, 18, 28, 0.72); --border: rgba(255, 255, 255, 0.12); --accent: #38d7ff; --text: #f1f5f9; --muted: #94a3b8; }
+  * { box-sizing: border-box; user-select: none; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, system-ui, sans-serif; }
+  .viewport { position: relative; width: 100vw; height: 100vh; background: radial-gradient(circle at 50% 45%, #121a2a 0%, #06090f 85%); }
+  #rv-img { width: 100%; height: 100%; object-fit: cover; display: block; cursor: grab; touch-action: none; -webkit-user-drag: none; }
   #rv-img:active { cursor: grabbing; }
-  canvas#bev { width: 100%; height: 240px; background: #070a10; border-radius: 8px; }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
-  button { background: #1d2738; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer; }
+  .glass { background: var(--glass); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border: 1px solid var(--border); border-radius: 14px; box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45); }
+
+  /* Top-Left Tesla Cluster */
+  .tesla-cluster { position: absolute; top: 16px; left: 16px; padding: 14px 18px; min-width: 256px; z-index: 10; }
+  .cluster-top { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
+  .speed-num { font-size: 46px; font-weight: 700; line-height: 1; letter-spacing: -1.5px; color: #fff; }
+  .speed-unit { font-size: 12px; color: var(--muted); font-weight: 600; margin-left: 4px; }
+  .gears { display: flex; gap: 10px; font-size: 13px; font-weight: 700; color: #475569; letter-spacing: 0.5px; }
+  .gears .active { color: #f8fafc; }
+  .fsd-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+  .ap-dot { width: 18px; height: 18px; border-radius: 50%; border: 2.5px solid var(--accent); display: inline-flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 800; color: var(--accent); box-shadow: 0 0 10px rgba(56, 215, 255, 0.55); }
+  .badge { background: rgba(56, 215, 255, 0.14); color: var(--accent); padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid rgba(56, 215, 255, 0.25); }
+  .badge.red { background: rgba(244, 63, 94, 0.24); color: #fda4af; border-color: rgba(244, 63, 94, 0.4); }
+  .badge.green { background: rgba(34, 197, 94, 0.2); color: #86efac; border-color: rgba(34, 197, 94, 0.35); }
+  .badge.yellow { background: rgba(245, 158, 11, 0.24); color: #fcd34d; border-color: rgba(245, 158, 11, 0.4); }
+  .subline { margin-top: 8px; font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; gap: 10px; }
+
+  /* Top-Right Compact PiP Dashcam */
+  .pip-card { position: absolute; top: 16px; right: 16px; width: 312px; padding: 10px; z-index: 10; transition: opacity 0.2s; }
+  .pip-tabs { display: flex; gap: 4px; margin-bottom: 8px; align-items: center; justify-content: space-between; }
+  .pip-tabs button { flex: 1; padding: 4px 6px; font-size: 11px; border-radius: 7px; }
+  .pip-media { width: 100%; border-radius: 9px; background: #05070c; overflow: hidden; }
+  .pip-media img, .pip-media canvas { width: 100%; height: 170px; object-fit: cover; display: block; border-radius: 9px; }
+  .pip-show-btn { position: absolute; top: 16px; right: 16px; z-index: 10; display: none; padding: 8px 12px; border-radius: 10px; }
+
+  /* Bottom DashSplat Timeline & 3-DOF Dock */
+  .dock { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); width: min(94vw, 980px); padding: 10px 14px; z-index: 10; display: flex; flex-direction: column; gap: 8px; }
+  .scrub-row { display: flex; align-items: center; gap: 10px; }
+  input[type="range"]#scrubber { flex: 1; accent-color: var(--accent); cursor: pointer; height: 5px; }
+  .ctrl-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .btn-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select { background: rgba(25, 34, 52, 0.85); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 5px 10px; font-size: 11px; font-weight: 500; cursor: pointer; }
   button:hover, button.active { border-color: var(--accent); color: var(--accent); }
-  .hud { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-top: 10px; }
-  .metric { background: #0d131d; border: 1px solid var(--border); border-radius: 8px; padding: 8px; text-align: center; }
-  .metric .k { font-size: 11px; color: var(--muted); }
-  .metric .v { font-size: 15px; font-weight: 600; color: var(--accent); margin-top: 2px; }
+  .meta-pill { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
 </style>
 </head>
 <body>
-<header>
-  <h1>Vision-Only Autonomous Driving &amp; Interactive 3D Reality View</h1>
-  <div class="pills">
-    <span id="tl-badge" class="badge">TL: NONE</span>
-    <span id="haz-badge" class="badge">CLEAR</span>
-    <span id="status-badge" class="badge">Connecting...</span>
+<div class="viewport">
+  <img id="rv-img" alt="Interactive 3-DOF 3DGS Reality View" />
+
+  <!-- Top-Left Tesla Cluster -->
+  <div class="glass tesla-cluster">
+    <div class="cluster-top">
+      <div><span class="speed-num" id="spd-kmh">0</span><span class="speed-unit">KM/H</span></div>
+      <div class="gears"><span>P</span><span>R</span><span>N</span><span class="active">D</span></div>
+    </div>
+    <div class="fsd-row">
+      <span class="ap-dot" title="FSD Autopilot">FSD</span>
+      <span id="tl-badge" class="badge">TL: NONE</span>
+      <span id="haz-badge" class="badge green">CLEAR</span>
+      <span id="status-badge" class="badge">SYNC</span>
+    </div>
+    <div class="subline">
+      <span id="clip-label">-</span>
+      <span id="ctrl-label">Steer +0.00</span>
+    </div>
   </div>
-</header>
-<div class="grid">
-  <div class="col">
-    <div class="panel">
-      <div class="panel-title"><span>6 Cameras + XAI Attention</span><span id="clip-label">-</span></div>
-      <img id="cams-img" class="feed" alt="6 cameras" />
+
+  <!-- Top-Right Corner Dashcam PiP (Default: small Front camera) -->
+  <div id="pip-card" class="glass pip-card">
+    <div class="pip-tabs">
+      <button id="tab-front" class="active" onclick="setPip('front')">Front</button>
+      <button id="tab-cams" onclick="setPip('cams')">6-Cam</button>
+      <button id="tab-bev" onclick="setPip('bev')">BEV</button>
+      <button onclick="togglePip(false)">Hide</button>
     </div>
-    <div class="panel" style="flex:1;">
-      <div class="panel-title"><span>Vector Space BEV (Veh/Ped/Obs + Policy XAI)</span><span id="ctrl-label">Steer 0.00 | Brake 0.00</span></div>
-      <canvas id="bev" width="256" height="256"></canvas>
+    <div class="pip-media">
+      <img id="front-img" alt="Front Dashcam" />
+      <img id="cams-img" class="hidden" alt="6 Cameras" />
+      <canvas id="bev" class="hidden" width="256" height="256"></canvas>
     </div>
   </div>
-  <div class="panel">
-    <div class="panel-title">
-      <span>Interactive 360° Reality View (Drag horizontally to orbit)</span>
-      <span id="theta-label">θ = 0°</span>
+  <button id="pip-show-btn" class="glass pip-show-btn" onclick="togglePip(true)">Show Cam</button>
+
+  <!-- Bottom DashSplat Scrubber & 3-DOF Camera Dock -->
+  <div class="glass dock">
+    <div class="scrub-row">
+      <button id="play-btn" onclick="togglePause()">Pause</button>
+      <input id="scrubber" type="range" min="0" max="1" value="0" oninput="onScrub(this.value)" />
+      <span class="meta-pill" id="frame-label">0 / 0</span>
+      <select id="clip-select" onchange="selectClip(this.value)"></select>
     </div>
-    <img id="rv-img" class="feed" alt="Reality View 360" />
-    <div class="controls">
-      <button onclick="setDeg(0)">Chase 0°</button>
-      <button onclick="setDeg(45)">Front-Left 45°</button>
-      <button onclick="setDeg(90)">Side 90°</button>
-      <button onclick="setDeg(180)">Front 180°</button>
-      <button onclick="toggleOrbit()">Auto-Orbit</button>
-      <button id="xai-btn" class="active" onclick="toggleXai()">XAI Heatmap: ON</button>
-      <button onclick="togglePause()">Pause / Play</button>
-      <button onclick="resetSim()">Reset Clip</button>
-    </div>
-    <div class="hud">
-      <div class="metric"><div class="k">Perception</div><div class="v" id="m-perc">-</div></div>
-      <div class="metric"><div class="k">Policy + PID</div><div class="v" id="m-pol">-</div></div>
-      <div class="metric"><div class="k">Reality Chunk</div><div class="v" id="m-rv">-</div></div>
-      <div class="metric"><div class="k">Overlay</div><div class="v" id="m-ov">-</div></div>
-      <div class="metric"><div class="k">Speed</div><div class="v" id="m-spd">-</div></div>
+    <div class="ctrl-row">
+      <div class="btn-group">
+        <button onclick="setCam(0, -16, 16.5)">Chase -16°</button>
+        <button onclick="setCam(0, -22, 17.5)">Orbit -22°</button>
+        <button onclick="setCam(0, -58, 20.5)">High -58°</button>
+        <button onclick="setCam(90, -20, 16.5)">Side 90°</button>
+        <button onclick="setCam(180, -20, 16.5)">Front 180°</button>
+        <button id="orbit-btn" onclick="toggleOrbit()">Auto-Orbit</button>
+        <button id="res-btn" onclick="toggleRes()">480p</button>
+        <button id="xai-btn" class="active" onclick="toggleXai()">XAI</button>
+      </div>
+      <div class="meta-pill">
+        <span id="theta-label">θ=0° Pitch=-19° R=16.5m</span> &nbsp;|&nbsp; <span id="m-rv">3DGS: - ms</span>
+      </div>
     </div>
   </div>
 </div>
+
 <script>
 const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
 const ws = new WebSocket(proto + location.host + '/ws/stream');
-let theta = 0.0, dragging = false, lastX = 0, autoOrbit = false, paused = false, showXai = true;
+let theta = 0.0, pitchDeg = -19.0, radius = 16.5, dragging = false, lastX = 0, lastY = 0;
+let autoOrbit = false, paused = false, showXai = true, pipMode = 'front', scrubbing = false, renderRes = '480p';
 
 const rvImg = document.getElementById('rv-img');
+const frontImg = document.getElementById('front-img');
 const camsImg = document.getElementById('cams-img');
-const bev = document.getElementById('bev').getContext('2d');
+const bevCanvas = document.getElementById('bev');
+const bev = bevCanvas.getContext('2d');
 const bevBg = new Image();
+const scrubber = document.getElementById('scrubber');
+const clipSelect = document.getElementById('clip-select');
 
-rvImg.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; rvImg.setPointerCapture(e.pointerId); });
+function sendCam() {
+  ws.send(JSON.stringify({ theta_rad: theta, pitch_deg: pitchDeg, radius: radius }));
+}
+
+rvImg.addEventListener('pointerdown', (e) => { dragging = true; lastX = e.clientX; lastY = e.clientY; rvImg.setPointerCapture(e.pointerId); });
 rvImg.addEventListener('pointermove', (e) => {
   if (!dragging) return;
-  const dx = e.clientX - lastX; lastX = e.clientX;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
   theta = (theta - dx * 0.01 + 2 * Math.PI) % (2 * Math.PI);
-  ws.send(JSON.stringify({ theta_rad: theta }));
+  pitchDeg = Math.max(-82.0, Math.min(-6.0, pitchDeg - dy * 0.25));
+  sendCam();
 });
 rvImg.addEventListener('pointerup', () => { dragging = false; });
+rvImg.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  radius = Math.max(4.5, Math.min(22.0, radius + e.deltaY * 0.01));
+  sendCam();
+}, { passive: false });
 
-function setDeg(d) { theta = (d * Math.PI) / 180.0; ws.send(JSON.stringify({ theta_rad: theta })); }
-function toggleOrbit() { autoOrbit = !autoOrbit; ws.send(JSON.stringify({ auto_orbit: autoOrbit })); }
-function togglePause() { paused = !paused; ws.send(JSON.stringify({ paused })); }
-function resetSim() { ws.send(JSON.stringify({ action: 'reset', clip_idx: Math.floor(Math.random() * 4) })); }
+function setCam(deg, pDeg, rad) { theta = (deg * Math.PI) / 180.0; pitchDeg = pDeg; radius = rad; sendCam(); }
+function toggleOrbit() {
+  autoOrbit = !autoOrbit;
+  document.getElementById('orbit-btn').classList.toggle('active', autoOrbit);
+  ws.send(JSON.stringify({ auto_orbit: autoOrbit }));
+}
+function togglePause() {
+  paused = !paused;
+  document.getElementById('play-btn').textContent = paused ? 'Play' : 'Pause';
+  ws.send(JSON.stringify({ paused }));
+}
+function onScrub(val) {
+  ws.send(JSON.stringify({ action: 'seek', frame_idx: Number(val) }));
+}
+function selectClip(idx) {
+  ws.send(JSON.stringify({ action: 'select_clip', clip_idx: Number(idx) }));
+}
 function toggleXai() {
   showXai = !showXai;
-  const btn = document.getElementById('xai-btn');
-  btn.textContent = showXai ? 'XAI Heatmap: ON' : 'XAI Heatmap: OFF';
-  btn.classList.toggle('active', showXai);
+  document.getElementById('xai-btn').classList.toggle('active', showXai);
   ws.send(JSON.stringify({ show_xai: showXai }));
+}
+function toggleRes() {
+  renderRes = renderRes === '480p' ? '720p' : '480p';
+  const btn = document.getElementById('res-btn');
+  btn.textContent = renderRes;
+  btn.classList.toggle('active', renderRes === '720p');
+  ws.send(JSON.stringify({ render_res: renderRes }));
+}
+function setPip(mode) {
+  pipMode = mode;
+  ['front', 'cams', 'bev'].forEach((m) => {
+    document.getElementById('tab-' + m).classList.toggle('active', m === mode);
+  });
+  frontImg.classList.toggle('hidden', mode !== 'front');
+  camsImg.classList.toggle('hidden', mode !== 'cams');
+  bevCanvas.classList.toggle('hidden', mode !== 'bev');
+}
+function togglePip(show) {
+  document.getElementById('pip-card').classList.toggle('hidden', !show);
+  document.getElementById('pip-show-btn').style.display = show ? 'none' : 'block';
 }
 
 function egoToBevPx(ex, ey) {
-  const row = ((48.0 - ex) / 64.0) * 255.0;
-  const col = ((24.0 - ey) / 48.0) * 255.0;
-  return [col, row];
+  return [((24.0 - ey) / 48.0) * 255.0, ((48.0 - ex) / 64.0) * 255.0];
 }
-
 function drawBEV(route, wps, stopProb, anchors, bevB64) {
   bevBg.onload = () => {
     bev.clearRect(0, 0, 256, 256);
     bev.drawImage(bevBg, 0, 0, 256, 256);
     const [ex, ey] = egoToBevPx(0, 0);
-
-    // Route (amber dashed)
     bev.strokeStyle = '#f59e0b'; bev.lineWidth = 2; bev.setLineDash([4, 4]); bev.beginPath();
     bev.moveTo(ex, ey);
     route.forEach(([px, py]) => { const [cx, cy] = egoToBevPx(px, py); bev.lineTo(cx, cy); });
     bev.stroke(); bev.setLineDash([]);
-
-    // Predicted waypoints (cyan/red)
     bev.strokeStyle = stopProb > 0.5 ? '#f43f5e' : '#38d7ff'; bev.lineWidth = 3; bev.beginPath();
     bev.moveTo(ex, ey);
     wps.forEach(([px, py]) => { const [cx, cy] = egoToBevPx(px, py); bev.lineTo(cx, cy); });
     bev.stroke();
-
-    // Top XAI policy attention anchors (white rings)
     if (showXai && anchors) {
       anchors.forEach(([ax, ay, w]) => {
         const [cx, cy] = egoToBevPx(ax, ay);
-        bev.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-        bev.lineWidth = 1.5;
+        bev.strokeStyle = 'rgba(255,255,255,0.85)'; bev.lineWidth = 1.5;
         bev.beginPath(); bev.arc(cx, cy, 4 + w * 25, 0, Math.PI * 2); bev.stroke();
       });
     }
-
-    // Ego box
     bev.fillStyle = '#e6edf7'; bev.fillRect(ex - 5, ey - 9, 10, 18);
   };
   bevBg.src = 'data:image/jpeg;base64,' + bevB64;
 }
 
-ws.onopen = () => { document.getElementById('status-badge').textContent = 'LIVE STREAM'; };
-ws.onclose = () => { document.getElementById('status-badge').textContent = 'DISCONNECTED'; };
+ws.onopen = () => { document.getElementById('status-badge').textContent = 'LIVE'; };
+ws.onclose = () => { document.getElementById('status-badge').textContent = 'OFFLINE'; };
 ws.onmessage = (ev) => {
   const d = JSON.parse(ev.data);
   rvImg.src = 'data:image/jpeg;base64,' + d.reality_b64;
+  if (d.front_b64) frontImg.src = 'data:image/jpeg;base64,' + d.front_b64;
   camsImg.src = 'data:image/jpeg;base64,' + d.cams_b64;
+
+  document.getElementById('spd-kmh').textContent = Math.round(d.speed_mps * 3.6);
   document.getElementById('clip-label').textContent = `${d.town} | ${d.clip_id}`;
-  document.getElementById('theta-label').textContent = `θ = ${Math.round((d.theta_rad * 180) / Math.PI)}°`;
-  document.getElementById('ctrl-label').textContent = `Steer ${d.steer.toFixed(2)} | Throttle ${d.throttle.toFixed(2)} | Brake ${d.brake.toFixed(2)}`;
-  document.getElementById('m-perc').textContent = `${d.latency.perception_ms} ms`;
-  document.getElementById('m-pol').textContent = `${d.latency.policy_pid_ms} ms`;
-  document.getElementById('m-rv').textContent = `${d.latency.reality_view_ms} ms`;
-  document.getElementById('m-ov').textContent = `${d.latency.overlay_ms} ms`;
-  document.getElementById('m-spd').textContent = `${d.speed_mps} m/s`;
+  document.getElementById('ctrl-label').textContent = `Steer ${d.steer.toFixed(2)} | Brk ${d.brake.toFixed(2)}`;
+  document.getElementById('theta-label').textContent = `θ=${Math.round((d.theta_rad * 180) / Math.PI)}° Pitch=${d.pitch_deg.toFixed(0)}° R=${d.radius.toFixed(1)}m`;
+  const vramTxt = d.latency.vram_mb > 0 ? ` | ${(d.latency.vram_mb / 1024).toFixed(2)}GB` : '';
+  document.getElementById('m-rv').textContent = `${(d.latency.reality_mode || 'sana_sf').toUpperCase()} ${d.latency.render_res || '480p'}: ${d.latency.reality_view_ms} ms (${d.latency.reality_fps} FPS${vramTxt})`;
+
+  if (d.num_frames > 0) {
+    scrubber.max = Math.max(0, d.num_frames - 1);
+    scrubber.value = d.frame_idx;
+    document.getElementById('frame-label').textContent = `${d.frame_idx} / ${d.num_frames}`;
+  }
+  if (d.scenarios && clipSelect.options.length !== d.scenarios.length) {
+    clipSelect.innerHTML = '';
+    d.scenarios.forEach((name, idx) => {
+      const opt = document.createElement('option');
+      opt.value = idx; opt.textContent = name;
+      clipSelect.appendChild(opt);
+    });
+    clipSelect.value = d.clip_idx || 0;
+  }
 
   if (d.xai) {
     const tl = document.getElementById('tl-badge');
-    tl.textContent = `TL: ${d.xai.tl_state} (${Math.round(d.xai.tl_conf * 100)}%, ${d.xai.tl_dist_m}m)`;
+    tl.textContent = `TL: ${d.xai.tl_state} (${Math.round(d.xai.tl_conf * 100)}%)`;
     tl.className = 'badge ' + (d.xai.tl_state === 'RED' ? 'red' : d.xai.tl_state === 'GREEN' ? 'green' : d.xai.tl_state === 'YELLOW' ? 'yellow' : '');
 
     const haz = document.getElementById('haz-badge');
     const sr = d.xai.safety_reason || 'CLEAR';
     const ped = d.xai.hazard_pedestrian > 0.5 || sr === 'PEDESTRIAN_IN_PATH';
     const obs = d.xai.hazard_obstacle > 0.5 || sr === 'OBSTACLE_IN_PATH';
-    haz.textContent = sr !== 'CLEAR' ? `SHIELD: ${sr}` : (ped ? 'PEDESTRIAN NEAR' : obs ? 'OBSTACLE IN PATH' : 'PATH CLEAR');
+    haz.textContent = sr !== 'CLEAR' ? sr : (ped ? 'PEDESTRIAN' : obs ? 'OBSTACLE' : 'CLEAR');
     haz.className = 'badge ' + (sr !== 'CLEAR' || ped || obs ? 'red' : 'green');
-    drawBEV(d.route, d.waypoints, d.stop_prob, d.xai.top_policy_anchors, d.bev_b64);
+    if (pipMode === 'bev') drawBEV(d.route, d.waypoints, d.stop_prob, d.xai.top_policy_anchors, d.bev_b64);
   }
 };
 </script>

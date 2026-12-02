@@ -266,3 +266,172 @@ def test_explainability_audit_pipeline(tmp_path: Path) -> None:
     assert "drop_front" in report["camera_ablations"]
     assert (tmp_path / "audit" / "audit_report.json").is_file()
     assert (tmp_path / "audit" / "xai_sample_00.png").is_file()
+
+
+def test_modular_packages_and_v1_shims() -> None:
+    from models.backbone import MultiCamBackbone as LegacyBB
+    from models.common import MultiCamBackbone, UniversalVisionEncoder
+    from models.common.geometry import CameraCalibration
+    from models.decision_policy import DecisionPolicy as LegacyDP
+    from models.driving_policy.v1 import DecisionPolicy, PurePursuitPID, SafetyShield, VectorSpaceEncoder
+    from models.geometry import CameraCalibration as LegacyCalib
+    from models.reality_view import FrozenCausalVAE, RealityViewDiT, SanaSelfForcingRealityView
+
+    assert LegacyBB is MultiCamBackbone and UniversalVisionEncoder is MultiCamBackbone
+    assert LegacyCalib is CameraCalibration
+    assert LegacyDP is DecisionPolicy
+    assert VectorSpaceEncoder is not None and PurePursuitPID is not None and SafetyShield is not None
+    assert FrozenCausalVAE is not None and RealityViewDiT is not None and SanaSelfForcingRealityView is not None
+
+
+def test_driving_policy_v2_dual_system_vla() -> None:
+    from models.driving_policy.v2_vla import DualSystemVLAPolicy
+
+    calibs, _ = load_sensor_rig("configs/sensors.yaml")
+    rays = compute_static_camera_rays(calibs, 9, 16)
+    vla = DualSystemVLAPolicy(
+        backbone_name="tiny_stub",
+        uve_dim=64,
+        expert_preset="tiny",
+        num_intent_tokens=6,
+        num_waypoints=16,
+        pretrained_backbone=False,
+        stub_vlm=True,
+    )
+    rgb = torch.rand(2, 6, 3, 288, 512)
+    route = torch.rand(2, 10, 2) * 15.0
+    ego_spd = torch.tensor([6.5, 0.2])
+    gt_wps = torch.rand(2, 16, 2) * 18.0
+    gt_ctrl = torch.zeros(2, 3)
+    gt_spd = torch.tensor([7.0, 0.0])
+    gt_stop = torch.tensor([0.0, 1.0])
+    nav_ids = torch.tensor([0, 7], dtype=torch.long)
+    gt_risk = torch.tensor([[0.0, 0.0, 0.0, 0.0], [1.0, 0.0, 1.0, 1.0]])
+
+    loss, stats = vla.compute_loss(
+        rgb_6cam=rgb,
+        gt_waypoints=gt_wps,
+        gt_controls=gt_ctrl,
+        gt_speed=gt_spd,
+        gt_stop=gt_stop,
+        route_waypoints=route,
+        ego_speed=ego_spd,
+        cam_rays=rays,
+        nav_command_ids=nav_ids,
+        gt_risk=gt_risk,
+    )
+    assert torch.isfinite(loss) and "flow_wp" in stats
+    loss.backward()
+    assert vla.system2.intent_queries.grad is not None
+    assert vla.system1.wp_vel_head.weight.grad is not None
+
+    with torch.no_grad():
+        s0 = vla.step(rgb[:1], route[:1], ego_spd[:1], cam_rays=rays, step_idx=0, s2_period=3, num_flow_steps=2)
+        cached_ref = vla._cached_intent
+        s1 = vla.step(rgb[:1], route[:1], ego_spd[:1], cam_rays=rays, step_idx=1, s2_period=3, num_flow_steps=2)
+        assert vla._cached_intent is cached_ref
+        assert s0["waypoints"].shape == (1, 16, 2)
+        assert s1["uve_tokens"].shape == (1, 144, 64)
+
+
+def test_reality_view_v2_sana_self_forcing_and_kv_cache() -> None:
+    from models.reality_view import SanaSelfForcingRealityView
+
+    rv = SanaSelfForcingRealityView(
+        latent_channels=16,
+        uve_dim=64,
+        d_model=64,
+        depth=2,
+        n_heads=4,
+        chunk_frames=4,
+        max_cache_frames=8,
+        stub=True,
+    )
+    gt_frames = torch.rand(1, 3, 8, 128, 256)
+    seq_uve = torch.randn(1, 2, 24, 64)
+    seq_kin = torch.randn(1, 8, 6)
+    cam_pose = torch.tensor([[0.0, 1.0, 0.7, -0.22]])
+
+    l1, st1 = rv.compute_meanflow_loss(gt_frames[:, :, :4], seq_uve[:, 0], seq_kin[:, :4], cam_pose=cam_pose)
+    assert torch.isfinite(l1) and "flow_mse" in st1
+
+    l2, st2 = rv.compute_self_forcing_loss(
+        gt_frames, seq_uve, seq_kin, chunk_frames=4, num_chunks=2, num_steps=2, cam_pose=cam_pose
+    )
+    assert torch.isfinite(l2) and "sf_lat_l1" in st2
+    l2.backward()
+    assert rv.conditioner.vis_proj[1].weight.grad is not None
+    assert rv.temporal_blocks[0].qkv.weight.grad is not None
+
+    with torch.no_grad():
+        c1 = rv.sample_chunk(seq_uve[:, 0], seq_kin[:, :4], cam_pose=cam_pose, num_steps=2, latent_hw=(4, 8))
+        c2 = rv.sample_chunk(
+            seq_uve[:, 1],
+            seq_kin[:, 4:8],
+            prev_latent=c1["last_latent"],
+            cam_pose=cam_pose,
+            kv_cache=c1["kv_cache"],
+            num_steps=2,
+            latent_hw=(4, 8),
+        )
+    assert c1["frames"].shape == (1, 3, 4, 128, 256)
+    assert c2["frames"].shape == (1, 3, 4, 128, 256)
+    assert len(c2["kv_cache"]) == 2
+    assert c2["kv_cache"][0][0].shape[2] == 8
+
+
+def test_collect_v5_vla_annotation_synthesizer() -> None:
+    from data_collection.collect_v5_dataset import synthesize_vla_annotations
+    from data_pipeline.schema import AgentBox3D
+
+    straight_route = np.stack([np.linspace(3.0, 30.0, 10), np.zeros(10)], axis=-1).astype(np.float32)
+    left_route = np.stack([np.linspace(3.0, 30.0, 10), np.linspace(0.5, 8.0, 10)], axis=-1).astype(np.float32)
+    right_route = np.stack([np.linspace(3.0, 30.0, 10), np.linspace(-0.5, -8.0, 10)], axis=-1).astype(np.float32)
+
+    cmd_red, cap_red, _ = synthesize_vla_annotations(straight_route, [], tl_state=3, tl_dist_m=10.5, sign_state=0, sign_dist_m=-1.0, ego_speed_mps=2.0, stop_flag=1.0)
+    assert cmd_red == "STOP_RED_LIGHT" and "red traffic light" in cap_red
+
+    ped = [AgentBox3D(category="pedestrian", x=12.0, y=0.8, z=0.9, length=0.7, width=0.7, height=1.7, yaw=0.0, vx=0.0, vy=0.5)]
+    cmd_ped, _, _ = synthesize_vla_annotations(straight_route, ped, tl_state=0, tl_dist_m=-1.0, sign_state=0, sign_dist_m=-1.0, ego_speed_mps=4.0, stop_flag=1.0)
+    assert cmd_ped == "YIELD_PEDESTRIAN"
+
+    cmd_l, _, _ = synthesize_vla_annotations(left_route, [], tl_state=1, tl_dist_m=12.0, sign_state=0, sign_dist_m=-1.0, ego_speed_mps=7.0, stop_flag=0.0)
+    cmd_r, _, _ = synthesize_vla_annotations(right_route, [], tl_state=0, tl_dist_m=-1.0, sign_state=0, sign_dist_m=-1.0, ego_speed_mps=7.0, stop_flag=0.0)
+    cmd_c, _, _ = synthesize_vla_annotations(straight_route, [], tl_state=0, tl_dist_m=-1.0, sign_state=0, sign_dist_m=-1.0, ego_speed_mps=9.5, stop_flag=0.0)
+    assert cmd_l == "TURN_LEFT" and cmd_r == "TURN_RIGHT" and cmd_c == "FOLLOW_LANE"
+
+
+def test_modal_volume_sync_and_runpod_v5_commands(tmp_path, monkeypatch) -> None:
+    import types
+    import data_collection.collect_v5_dataset as collect_mod
+    from infra.runpod.launch_v5_runpod import build_remote_command
+
+    ep_file = tmp_path / "ep_000.npz"
+    ep_file.write_bytes(b"npz-stub")
+    calls = []
+
+    def fake_run(cmd, check=False, capture_output=True, text=True):
+        calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(collect_mod.subprocess, "run", fake_run)
+    uploaded = collect_mod.sync_files_to_modal_volume([ep_file], volume_name="fsd-carla-data", remote_dir="ue58_v5_dataset/")
+    assert uploaded == 1
+    assert calls == [
+        ["modal", "volume", "put", "fsd-carla-data", str(ep_file), "/ue58_v5_dataset/ep_000.npz", "--force"]
+    ]
+
+    cmd_collect = build_remote_command("collect", modal_sync=True)
+    cmd_reality = build_remote_command("train_reality", modal_sync=True)
+    cmd_policy = build_remote_command("train_policy", modal_sync=True)
+    cmd_no_modal = build_remote_command("collect", modal_sync=False)
+
+    assert "modal volume get fsd-carla-data /ue58_v5_dataset" in cmd_collect
+    assert "--modal-volume fsd-carla-data" in cmd_collect
+    assert "modal volume put fsd-carla-data /workspace/datasets/ue58_v5_dataset /ue58_v5_dataset --force" in cmd_collect
+    assert "modal volume get fsd-carla-data /ue58_v5_dataset" in cmd_reality
+    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/reality_view_v2 /reality_view_v2 --force" in cmd_reality
+    assert "modal volume get fsd-carla-data /ue58_v5_dataset" in cmd_policy
+    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/driving_policy_v2 /driving_policy_v2 --force" in cmd_policy
+    assert "modal volume" not in cmd_no_modal
+

@@ -66,3 +66,17 @@ def test_overlay_renderer_speed_and_output() -> None:
     assert out.dtype == np.uint8
     assert out.sum() > 0
     assert ms < 25.0  # Generous CPU CI threshold; typically < 1.5 ms
+
+    # 3-DOF orbital clamp & ground guard check (camera never drops below z=0.65m or enters ego)
+    for raw_r, raw_p in ((1.0, 25.0), (50.0, -120.0), (4.5, -6.0)):
+        c_clamp = orbital_camera_calibration(theta_rad=1.1, radius=raw_r, pitch_deg=raw_p)
+        R_ec = c_clamp.T_ego_from_cam
+        cam_z = float(R_ec[2, 3])
+        assert cam_z >= 0.649
+        dist_target = float(np.linalg.norm(R_ec[:3, 3] - np.array([0.0, 0.0, 1.0])))
+        assert 4.4 <= dist_target <= 22.1
+
+    out_steep, _ = renderer.render(
+        frame, waypoints, theta_rad=1.57, steer=-0.2, brake=0.0, target_speed=8.0, pitch_deg=-65.0, radius=14.0
+    )
+    assert out_steep.shape == (288, 512, 3) and out_steep.sum() > 0

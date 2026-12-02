@@ -45,12 +45,14 @@ class PseudoOrbitalSynthesizer:
         depth_6cam: np.ndarray,
         calibs: list[CameraCalibration],
         theta_rad: float,
+        pitch_deg: float | None = None,
+        radius: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Render pseudo-orbital RGB [H, W, 3] uint8 and visibility mask [H, W] float32."""
         orb_calib = orbital_camera_calibration(
             theta_rad=theta_rad,
-            radius=self.orbital_radius,
-            pitch_deg=self.orbital_pitch_deg,
+            radius=self.orbital_radius if radius is None else float(radius),
+            pitch_deg=self.orbital_pitch_deg if pitch_deg is None else float(pitch_deg),
             fov_deg=self.orbital_fov_deg,
             width=self.width,
             height=self.height,
