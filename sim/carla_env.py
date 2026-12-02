@@ -245,6 +245,7 @@ class CarlaServerProcess:
             self.carla_root,
             "/workspace",
             "/workspace/carla_ue58",
+            "/opt/carla_ue58",
             os.getcwd(),
             "/home/carla",
             "/home/carla/CARLA",

@@ -32,7 +32,7 @@ MODE_DEFAULTS = {
         "pod_name": "fsd-carla-v5-collect",
         "min_vcpu": 8,
         "min_mem": 32,
-        "container_disk_gb": 50,
+        "container_disk_gb": 80,
     },
     "train_reality": {
         "gpu": "NVIDIA A100 80GB PCIe",
@@ -52,17 +52,43 @@ MODE_DEFAULTS = {
     },
 }
 
-_SELF_TERMINATE_TRAP = (
-    "_self_terminate() { "
-    "if [ -n \"${RUNPOD_API_KEY:-}\" ] && [ -n \"${RUNPOD_POD_ID:-}\" ]; then "
-    "python3 -c 'import json,os,urllib.request; "
-    "req=urllib.request.Request(\"https://api.runpod.io/graphql\", "
-    "data=json.dumps({\"query\":\"mutation($id:String!){podTerminate(input:{podId:$id})}\",\"variables\":{\"id\":os.environ[\"RUNPOD_POD_ID\"]}}).encode(), "
-    "headers={\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer \"+os.environ[\"RUNPOD_API_KEY\"],\"User-Agent\":\"fsd-carla/1.0\"}); "
-    "print(\"SELF_TERMINATE:\", urllib.request.urlopen(req,timeout=15).read().decode())' || true; "
-    "fi; }; "
-    "trap _self_terminate EXIT; "
-)
+def _build_self_terminate_trap(
+    mode: str,
+    log_file: str,
+    modal_sync: bool = True,
+    modal_ckpt_vol: str = "fsd-carla-checkpoints",
+    keep_on_error: bool = False,
+) -> str:
+    err_upload = (
+        f"if [ $rc -ne 0 ] && command -v modal >/dev/null 2>&1; then "
+        f"modal volume put {modal_ckpt_vol} {log_file} /runpod_logs/{mode}_err_${{RUNPOD_POD_ID:-local}}.log --force >/dev/null 2>&1 || true; "
+        f"fi; "
+        if modal_sync
+        else ""
+    )
+    keep_guard = (
+        "if [ $rc -ne 0 ]; then "
+        "echo \"KEEP_ON_ERROR: exit code $rc - pod left running for SSH inspection\"; "
+        "return 0; "
+        "fi; "
+        if keep_on_error
+        else ""
+    )
+    return (
+        "_self_terminate() { "
+        "rc=$?; "
+        "echo \"[V5 EXIT] rc=$rc\"; "
+        f"{err_upload}"
+        f"{keep_guard}"
+        "if [ -n \"${RUNPOD_API_KEY:-}\" ] && [ -n \"${RUNPOD_POD_ID:-}\" ]; then "
+        "python3 -c 'import json,os,urllib.request; "
+        "req=urllib.request.Request(\"https://api.runpod.io/graphql\", "
+        "data=json.dumps({\"query\":\"mutation($id:String!){podTerminate(input:{podId:$id})}\",\"variables\":{\"id\":os.environ[\"RUNPOD_POD_ID\"]}}).encode(), "
+        "headers={\"Content-Type\":\"application/json\",\"Authorization\":\"Bearer \"+os.environ[\"RUNPOD_API_KEY\"],\"User-Agent\":\"fsd-carla/1.0\"}); "
+        "print(\"SELF_TERMINATE:\", urllib.request.urlopen(req,timeout=15).read().decode())' || true; "
+        "fi; }; "
+        "trap _self_terminate EXIT; "
+    )
 
 
 def build_pod_input(
@@ -134,6 +160,7 @@ def build_remote_command(
     modal_ckpt_vol: str = "fsd-carla-checkpoints",
     modal_dataset_path: str = "/ue58_v5_dataset",
     modal_sync_every: int = 10,
+    keep_on_error: bool = False,
 ) -> str:
     """Build idempotent RunPod remote execution command with optional Modal Volume sync and auto-termination."""
     repo_sync = (
@@ -146,38 +173,43 @@ def build_remote_command(
 
     if mode == "collect":
         install = (
+            "echo \"[V5 1/5] Installing OS runtime & Vulkan packages...\" && "
             "apt-get update -qq && "
             "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libvulkan1 libomp5 libsdl2-2.0-0 xdg-user-dirs libgl1 libglib2.0-0 curl aria2 pigz && "
             "(id -u carla >/dev/null 2>&1 || useradd -m carla) && "
-            "if [ ! -f /workspace/carla_ue58/CarlaUnreal.sh ]; then "
-            "mkdir -p /workspace/carla_ue58 && "
-            "aria2c -x 16 -s 16 -k 16M --console-log-level=warn --summary-interval=10 -d /tmp -o CARLA_1.0.tar.gz https://downloads.carlasim.com/Linux/CARLA_1.0.tar.gz && "
-            "tar -I pigz --no-same-owner --strip-components=1 -xf /tmp/CARLA_1.0.tar.gz -C /workspace/carla_ue58 && "
-            "rm -f /tmp/CARLA_1.0.tar.gz && "
-            "(chown -R carla:carla /workspace/carla_ue58 2>/dev/null || chmod -R a+rwX /workspace/carla_ue58 || true); "
+            "echo \"[V5 2/5] Downloading & extracting CARLA 1.0 to /opt/carla_ue58...\" && "
+            "if [ ! -f /opt/carla_ue58/CarlaUnreal.sh ]; then "
+            "mkdir -p /opt/carla_ue58 && "
+            "aria2c -x 16 -s 16 -k 16M --console-log-level=warn --summary-interval=10 -d /workspace -o CARLA_1.0.tar.gz https://downloads.carlasim.com/Linux/CARLA_1.0.tar.gz && "
+            "tar -I pigz --no-same-owner --strip-components=1 -xf /workspace/CARLA_1.0.tar.gz -C /opt/carla_ue58 && "
+            "rm -f /workspace/CARLA_1.0.tar.gz && "
+            "chown -R carla:carla /opt/carla_ue58; "
             "fi && "
+            "echo \"[V5 3/5] Inspecting wheels & installing Python/CARLA deps...\" && "
+            "ls -la /opt/carla_ue58 /opt/carla_ue58/PythonAPI/carla/dist || true && "
             "PYBIN=python3 && "
-            "if ls /workspace/carla_ue58/PythonAPI/carla/dist/*cp311*.whl >/dev/null 2>&1; then "
-            f"pip install --no-cache-dir -q \"numpy>=1.26,<2.0\" pyyaml pillow opencv-python-headless einops timm scipy{modal_pkg} /workspace/carla_ue58/PythonAPI/carla/dist/*cp311*.whl; "
-            "elif ls /workspace/carla_ue58/PythonAPI/carla/dist/*cp312*.whl >/dev/null 2>&1; then "
+            "if ls /opt/carla_ue58/PythonAPI/carla/dist/*cp311*.whl >/dev/null 2>&1; then "
+            f"pip install --no-cache-dir -q \"numpy>=1.26,<2.0\" pyyaml pillow opencv-python-headless einops timm scipy{modal_pkg} /opt/carla_ue58/PythonAPI/carla/dist/*cp311*.whl; "
+            "elif ls /opt/carla_ue58/PythonAPI/carla/dist/*cp312*.whl >/dev/null 2>&1; then "
             f"pip install --no-cache-dir -q uv{modal_pkg} && "
             "uv venv --python 3.12 /root/carla_venv && "
             "uv pip install --python /root/carla_venv/bin/python torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
             f"uv pip install --python /root/carla_venv/bin/python \"numpy>=1.26,<2.0\" pyyaml pillow opencv-python-headless einops timm scipy{modal_pkg} && "
-            "uv pip install --python /root/carla_venv/bin/python /workspace/carla_ue58/PythonAPI/carla/dist/*cp312*.whl && "
+            "uv pip install --python /root/carla_venv/bin/python /opt/carla_ue58/PythonAPI/carla/dist/*cp312*.whl && "
             "PYBIN=/root/carla_venv/bin/python; "
-            "elif ls /workspace/carla_ue58/PythonAPI/carla/dist/*cp310*.whl >/dev/null 2>&1; then "
+            "elif ls /opt/carla_ue58/PythonAPI/carla/dist/*cp310*.whl >/dev/null 2>&1; then "
             f"pip install --no-cache-dir -q uv{modal_pkg} && "
             "uv venv --python 3.10 /root/carla_venv && "
             "uv pip install --python /root/carla_venv/bin/python torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
             f"uv pip install --python /root/carla_venv/bin/python \"numpy>=1.26,<2.0\" pyyaml pillow opencv-python-headless einops timm scipy{modal_pkg} && "
-            "uv pip install --python /root/carla_venv/bin/python /workspace/carla_ue58/PythonAPI/carla/dist/*cp310*.whl && "
+            "uv pip install --python /root/carla_venv/bin/python /opt/carla_ue58/PythonAPI/carla/dist/*cp310*.whl && "
             "PYBIN=/root/carla_venv/bin/python; "
             "else "
             f"pip install --no-cache-dir -q \"numpy>=1.26,<2.0\" pyyaml pillow opencv-python-headless einops timm scipy{modal_pkg}; "
             "fi"
         )
         pre_sync = (
+            f"echo \"[V5 4/5] Pre-syncing Modal dataset...\" && "
             f"(modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force || true) && "
             if modal_sync
             else ""
@@ -193,7 +225,8 @@ def build_remote_command(
             else ""
         )
         run_step = (
-            f"{pre_sync}\"$PYBIN\" -u -m data_collection.collect_v5_dataset --spawn-server "
+            f"{pre_sync}echo \"[V5 5/5] Launching collect_v5_dataset...\" && "
+            f"\"$PYBIN\" -u -m data_collection.collect_v5_dataset --spawn-server "
             f"--episodes {int(episodes)} --steps-per-ep {int(steps_per_ep)} "
             f"--ep-start {int(ep_start)} --ep-end {int(ep_end)} --output-dir /workspace/datasets/ue58_v5_dataset"
             f"{modal_args}{post_sync}"
@@ -242,7 +275,14 @@ def build_remote_command(
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
-    inner = f"set -euo pipefail; set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; {_SELF_TERMINATE_TRAP} {repo_sync} && {install} && {run_step}"
+    trap_cmd = _build_self_terminate_trap(
+        mode=mode,
+        log_file=log_file,
+        modal_sync=modal_sync,
+        modal_ckpt_vol=modal_ckpt_vol,
+        keep_on_error=keep_on_error,
+    )
+    inner = f"set -euo pipefail; set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; {trap_cmd} {repo_sync} && {install} && {run_step}"
     return f"bash -lc {shlex.quote('nohup bash -c ' + shlex.quote(inner) + f' > {log_file} 2>&1 < /dev/null &')}"
 
 
@@ -262,6 +302,7 @@ def main() -> None:
     parser.add_argument("--modal-dataset-path", default="/ue58_v5_dataset")
     parser.add_argument("--modal-sync-every", type=int, default=10)
     parser.add_argument("--no-modal-sync", action="store_true")
+    parser.add_argument("--keep-on-error", action="store_true")
     parser.add_argument("--no-start", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
@@ -287,6 +328,7 @@ def main() -> None:
         modal_ckpt_vol=args.modal_ckpt_vol,
         modal_dataset_path=args.modal_dataset_path,
         modal_sync_every=args.modal_sync_every,
+        keep_on_error=args.keep_on_error,
     )
 
     if args.dry_run:
