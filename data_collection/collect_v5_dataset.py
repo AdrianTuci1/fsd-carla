@@ -188,7 +188,7 @@ def collect_v5_unified_dataset(
 
     srv: CarlaServerProcess | None = None
     if spawn_server:
-        srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=150.0)
+        srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=300.0)
         srv.__enter__()
 
     env = _connect_env("Town10HD")
@@ -242,7 +242,7 @@ def collect_v5_unified_dataset(
                 if srv is not None:
                     srv.__exit__(None, None, None)
                 subprocess.run(["pkill", "-9", "-f", "CarlaUnreal-Linux-Shipping"], check=False)
-                srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=150.0)
+                srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=300.0)
                 srv.__enter__()
                 env = _connect_env(town)
                 continue
