@@ -147,11 +147,13 @@ def build_remote_command(
     if mode == "collect":
         install = (
             "apt-get update -qq && "
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libvulkan1 libomp5 libsdl2-2.0-0 xdg-user-dirs libgl1 libglib2.0-0 curl && "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libvulkan1 libomp5 libsdl2-2.0-0 xdg-user-dirs libgl1 libglib2.0-0 curl aria2 pigz && "
             "(id -u carla >/dev/null 2>&1 || useradd -m carla) && "
             "if [ ! -f /workspace/carla_ue58/CarlaUnreal.sh ]; then "
             "mkdir -p /workspace/carla_ue58 && "
-            "curl -fL --retry 5 https://downloads.carlasim.com/Linux/CARLA_1.0.tar.gz | tar --no-same-owner --strip-components=1 -xz -C /workspace/carla_ue58 && "
+            "aria2c -x 16 -s 16 -k 16M --console-log-level=warn --summary-interval=10 -d /tmp -o CARLA_1.0.tar.gz https://downloads.carlasim.com/Linux/CARLA_1.0.tar.gz && "
+            "tar -I pigz --no-same-owner --strip-components=1 -xf /tmp/CARLA_1.0.tar.gz -C /workspace/carla_ue58 && "
+            "rm -f /tmp/CARLA_1.0.tar.gz && "
             "(chown -R carla:carla /workspace/carla_ue58 2>/dev/null || chmod -R a+rwX /workspace/carla_ue58 || true); "
             "fi && "
             "PYBIN=python3 && "
