@@ -84,7 +84,7 @@ Collected in a **single pass** in CARLA 1.0 (Unreal Engine 5.8) via [`collect_v5
 - **Maps & Weather**: `Town10HD`, `Town15`, `Town12` across day, sunset, wet road, night, and heavy rain (`ClearNoon`, `WetNoon`, `ClearSunset`, `HardRainSunset`, `ClearNight`, `WetCloudyNight`, `HardRainNight`).
 - **Per-Frame Modalities**:
   - `cam_jpgs` (6 ego cameras @ `288×512`) + `hr_jpgs` (`576×1024` front camera)
-  - **`drone_jpgs`** (distant virtual drone chase-cam `x=-13.5m, z=7.2m, pitch=-21°, fov=78°` @ `448×768`, **strictly Reality View ground-truth target**)
+  - **`drone_jpgs`** (distant virtual drone chase-cam `x=-11.0m, z=6.8m, pitch=-17°, fov=84°` @ `448×768`, **strictly Reality View ground-truth target**)
   - `ego_poses [4,4]`, `ego_speeds`, `expert_controls [steer, throttle, brake]`, `routes [10,2]`, `expert_wps_16 [16,2]`, `bev_sems [8,256,256]`, `vox_occs`
   - **`nav_commands`** & **`scene_captions`** synthesized deterministically from CARLA privileged state for **System 2 VLA**.
 

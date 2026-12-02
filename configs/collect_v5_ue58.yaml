@@ -16,7 +16,7 @@ drone_cam:
   enable: true
   hw: [448, 768]
   # Virtual distant drone chase-cam strictly for supervised Reality View V2 ground-truth
-  pose_xyz_pitch_fov: [-13.5, 0.0, 7.2, -21.0, 78.0]
+  pose_xyz_pitch_fov: [-11.0, 0.0, 6.8, -17.0, 84.0]
   jpg_quality: 90
 
 ego_cams:

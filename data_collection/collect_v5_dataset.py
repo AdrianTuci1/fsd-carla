@@ -166,7 +166,7 @@ def collect_v5_unified_dataset(
 
     d_cfg = col_cfg.get("drone_cam", {})
     drone_hw = tuple(int(v) for v in d_cfg.get("hw", [448, 768]))
-    drone_pose = tuple(float(v) for v in d_cfg.get("pose_xyz_pitch_fov", [-13.5, 0.0, 7.2, -21.0, 78.0]))
+    drone_pose = tuple(float(v) for v in d_cfg.get("pose_xyz_pitch_fov", [-11.0, 0.0, 6.8, -17.0, 84.0]))
     drone_q = int(d_cfg.get("jpg_quality", 90))
     cam_q = int(col_cfg.get("ego_cams", {}).get("jpg_quality", 85))
 
