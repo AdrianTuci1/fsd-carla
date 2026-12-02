@@ -380,7 +380,7 @@ class CarlaClosedLoopEnv:
         enable_depth: bool = False,
         enable_drone_cam: bool = False,
         drone_cam_hw: tuple[int, int] = (448, 768),
-        drone_cam_pose: tuple[float, float, float, float, float] = (-11.0, 0.0, 6.8, -17.0, 84.0),
+        drone_cam_pose: tuple[float, float, float, float, float] = (-14.5, 0.0, 9.0, -17.0, 84.0),
     ) -> None:
         import carla  # type: ignore
 
