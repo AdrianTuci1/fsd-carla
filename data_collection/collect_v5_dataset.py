@@ -196,8 +196,8 @@ def collect_v5_unified_dataset(
     weathers = _build_weather_presets(env.carla)
     rng = np.random.default_rng(5050 + int(ep_start))
 
-    # Group 10 consecutive episodes per town so UE 5.8 avoids unloading/reloading maps every episode.
-    ep_towns: list[str] = [towns[(i // 10) % len(towns)] for i in range(total_episodes)]
+    # Group 40 consecutive episodes per town (~40x5=200) so UE 5.8 only switches maps 4 times total.
+    ep_towns: list[str] = [towns[(i // 40) % len(towns)] for i in range(total_episodes)]
     s_idx = max(0, int(ep_start))
     e_idx = len(ep_towns) if ep_end is None else min(len(ep_towns), int(ep_end))
 
