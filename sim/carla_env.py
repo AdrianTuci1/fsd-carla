@@ -284,14 +284,37 @@ class CarlaServerProcess:
         if os.path.isdir(api_cand) and api_cand not in sys.path:
             sys.path.insert(0, api_cand)
 
+        # Probe headless Vulkan ICD: on headless hosts (e.g., driver 595+ without X11),
+        # libGLX_nvidia.so.0 fails vk_icdNegotiateLoaderICDInterfaceVersion (-3) while libEGL_nvidia.so.0 succeeds (0).
+        use_egl_icd = False
+        try:
+            import ctypes
+
+            def _probe_icd(lib_name: str) -> bool:
+                try:
+                    lib = ctypes.CDLL(lib_name)
+                    neg = getattr(lib, "vk_icdNegotiateLoaderICDInterfaceVersion", None)
+                    if neg is None:
+                        return False
+                    ver = ctypes.c_uint32(5)
+                    return int(neg(ctypes.byref(ver))) == 0
+                except OSError:
+                    return False
+
+            if not _probe_icd("libGLX_nvidia.so.0") and _probe_icd("libEGL_nvidia.so.0"):
+                use_egl_icd = True
+        except Exception:
+            pass
+
         # Ensure NVIDIA Vulkan ICD manifest exists with world-readable perms for user `carla`
         icd_dir = Path("/etc/vulkan/icd.d")
         icd_file = icd_dir / "nvidia_icd.json"
         if not icd_file.is_file() and not Path("/usr/share/vulkan/icd.d/nvidia_icd.json").is_file():
             try:
                 icd_dir.mkdir(parents=True, exist_ok=True)
+                icd_lib = "libEGL_nvidia.so.0" if use_egl_icd else "libGLX_nvidia.so.0"
                 icd_file.write_text(
-                    '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3"}}\n',
+                    f'{{"file_format_version":"1.0.1","ICD":{{"library_path":"{icd_lib}","api_version":"1.4.329"}}}}\n',
                     encoding="utf-8",
                 )
                 os.chmod(icd_file, 0o644)
@@ -320,6 +343,15 @@ class CarlaServerProcess:
         env = os.environ.copy()
         env.pop("SDL_VIDEODRIVER", None)  # Release.Dockerfile sets x11; unset for headless -RenderOffScreen
         env.setdefault("XDG_RUNTIME_DIR", "/tmp")
+        if use_egl_icd:
+            egl_icd_path = Path("/tmp/nvidia_egl_icd.json")
+            egl_icd_path.write_text(
+                '{"file_format_version":"1.0.1","ICD":{"library_path":"libEGL_nvidia.so.0","api_version":"1.4.329"}}\n',
+                encoding="utf-8",
+            )
+            os.chmod(egl_icd_path, 0o644)
+            env["VK_ICD_FILENAMES"] = str(egl_icd_path)
+            env["VK_DRIVER_FILES"] = str(egl_icd_path)
         print(f"[CARLA] Launching: {args} (cwd={workdir})", flush=True)
         # Inherit container stdout/stderr directly so UE4/Vulkan output streams live without any pipe deadlock
         self._log_file = None
