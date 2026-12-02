@@ -156,6 +156,7 @@ def collect_v5_unified_dataset(
     modal_remote_dir: str = "/ue58_v5_dataset",
     modal_sync_every: int = 10,
     spawn_server: bool = False,
+    commit_fn=None,
 ) -> dict:
     """Collect unified UE 5.8 episodes (6 cams + distant drone chase-cam + VLA text/controls)."""
     out_root = Path(output_dir)
@@ -393,6 +394,8 @@ def collect_v5_unified_dataset(
                     pending_sync.clear()
 
             if (ep + 1) % 5 == 0 or ep + 1 == e_idx:
+                if commit_fn is not None:
+                    commit_fn()
                 print(
                     f"[V5 Collect] ep={ep + 1}/{e_idx} town={town} weather={w_name} total_frames={total_frames}",
                     flush=True,
@@ -405,6 +408,11 @@ def collect_v5_unified_dataset(
             pass
         if srv is not None:
             srv.__exit__(None, None, None)
+        if commit_fn is not None:
+            try:
+                commit_fn()
+            except Exception:
+                pass
         if modal_volume and pending_sync:
             uploaded = sync_files_to_modal_volume(pending_sync, modal_volume, modal_remote_dir)
             print(

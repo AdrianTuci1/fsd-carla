@@ -602,3 +602,64 @@ def run_v4_eval_and_reel() -> dict:
         )
     ckpt_vol.commit()
     return res
+
+
+@app.function(
+    image=carla_image,
+    gpu=["A10G", "L40S"],
+    cpu=8,
+    memory=32768,
+    volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
+    timeout=60 * 120,
+    retries=0,
+)
+def collect_v5_chunk(
+    ep_start: int,
+    ep_end: int,
+    total_episodes: int = 200,
+    steps_per_ep: int = 240,
+) -> dict:
+    """Collect a parallel multi-town UE 5.8 V5 unified dataset chunk (6 cams + distant drone cam + VLA)."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from data_collection.collect_v5_dataset import collect_v5_unified_dataset
+
+    info = collect_v5_unified_dataset(
+        output_dir="/data/ue58_v5_dataset",
+        total_episodes=total_episodes,
+        steps_per_ep=steps_per_ep,
+        host="127.0.0.1",
+        port=2000,
+        config_path="configs/collect_v5_ue58.yaml",
+        ep_start=ep_start,
+        ep_end=ep_end,
+        spawn_server=True,
+        commit_fn=data_vol.commit,
+    )
+    data_vol.commit()
+    return info
+
+
+@app.function(
+    image=carla_image,
+    cpu=1,
+    memory=1024,
+    timeout=60 * 150,
+    retries=0,
+)
+def collect_v5_parallel(
+    total_episodes: int = 200,
+    num_workers: int = 4,
+    steps_per_ep: int = 240,
+) -> list[dict]:
+    """Fan out UE 5.8 V5 dataset collection across parallel Modal workers into fsd-carla-data:/ue58_v5_dataset."""
+    step = (total_episodes + num_workers - 1) // num_workers
+    ranges = [
+        (i * step, min(total_episodes, (i + 1) * step), total_episodes, steps_per_ep)
+        for i in range(num_workers)
+        if i * step < total_episodes
+    ]
+    return list(collect_v5_chunk.starmap(ranges))
+
