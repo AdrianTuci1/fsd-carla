@@ -155,6 +155,7 @@ def collect_v5_unified_dataset(
     modal_volume: str = "",
     modal_remote_dir: str = "/ue58_v5_dataset",
     modal_sync_every: int = 10,
+    spawn_server: bool = False,
 ) -> dict:
     """Collect unified UE 5.8 episodes (6 cams + distant drone chase-cam + VLA text/controls)."""
     out_root = Path(output_dir)
@@ -171,45 +172,80 @@ def collect_v5_unified_dataset(
     cam_q = int(col_cfg.get("ego_cams", {}).get("jpg_quality", 85))
 
     pid = PurePursuitPID(**pol_cfg["pid_controller"])
-    env = CarlaClosedLoopEnv(
-        host=host,
-        port=port,
-        town="Town10HD",
-        sensors_yaml=col_cfg.get("sensors_yaml", "configs/sensors.yaml"),
-        fixed_delta_s=float(col_cfg.get("fixed_delta_s", 0.1)),
-        enable_depth=bool(col_cfg.get("ego_cams", {}).get("enable_depth", True)),
-        enable_drone_cam=bool(d_cfg.get("enable", True)),
-        drone_cam_hw=drone_hw,  # type: ignore[arg-type]
-        drone_cam_pose=drone_pose,  # type: ignore[arg-type]
-    )
-    towns = _discover_real_towns(env, tuple(col_cfg.get("towns", ["Town10HD", "Town15", "Town12"])))
+
+    def _connect_env(initial_town: str = "Town10HD") -> CarlaClosedLoopEnv:
+        return CarlaClosedLoopEnv(
+            host=host,
+            port=port,
+            town=initial_town,
+            sensors_yaml=col_cfg.get("sensors_yaml", "configs/sensors.yaml"),
+            fixed_delta_s=float(col_cfg.get("fixed_delta_s", 0.1)),
+            enable_depth=bool(col_cfg.get("ego_cams", {}).get("enable_depth", True)),
+            enable_drone_cam=bool(d_cfg.get("enable", True)),
+            drone_cam_hw=drone_hw,  # type: ignore[arg-type]
+            drone_cam_pose=drone_pose,  # type: ignore[arg-type]
+        )
+
+    srv: CarlaServerProcess | None = None
+    if spawn_server:
+        srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=150.0)
+        srv.__enter__()
+
+    env = _connect_env("Town10HD")
+    towns = _discover_real_towns(env, tuple(col_cfg.get("towns", ["Town10HD", "Town15", "Town03_Opt", "Town04_Opt", "Town05_Opt"])))
     weathers = _build_weather_presets(env.carla)
     rng = np.random.default_rng(5050 + int(ep_start))
 
-    ep_towns: list[str] = [towns[i % len(towns)] for i in range(total_episodes)]
+    # Group 10 consecutive episodes per town so UE 5.8 avoids unloading/reloading maps every episode.
+    ep_towns: list[str] = [towns[(i // 10) % len(towns)] for i in range(total_episodes)]
     s_idx = max(0, int(ep_start))
     e_idx = len(ep_towns) if ep_end is None else min(len(ep_towns), int(ep_end))
 
     num_shards = 0
     total_frames = 0
     pending_sync: list[Path] = []
+    restarts = 0
+    max_restarts = 10
+    ep = s_idx
     try:
-        for ep in range(s_idx, e_idx):
+        while ep < e_idx:
             town = ep_towns[ep]
             shard_file = out_root / f"ep_{ep:03d}.npz"
             if shard_file.is_file():
                 num_shards += 1
+                ep += 1
                 continue
 
-            pid.reset()
-            sample, _ = env.reset(
-                route_idx=(ep * 5) % 140,
-                town=town,
-                num_vehicles=24 + (ep % 5) * 4,
-                num_pedestrians=20 + (ep % 3) * 6,
-                weather_idx=ep % 4,
-                max_steps=steps_per_ep + 20,
-            )
+            try:
+                pid.reset()
+                sample, _ = env.reset(
+                    route_idx=(ep * 5) % 140,
+                    town=town,
+                    num_vehicles=24 + (ep % 5) * 4,
+                    num_pedestrians=20 + (ep % 3) * 6,
+                    weather_idx=ep % 4,
+                    max_steps=steps_per_ep + 20,
+                )
+            except RuntimeError as exc:
+                if not spawn_server or restarts >= max_restarts:
+                    raise
+                restarts += 1
+                print(
+                    f"[V5 Collect][WARN] CARLA reset failed on ep={ep} town={town} ({exc}); "
+                    f"restarting CARLA server ({restarts}/{max_restarts})...",
+                    flush=True,
+                )
+                try:
+                    env.close()
+                except Exception:
+                    pass
+                if srv is not None:
+                    srv.__exit__(None, None, None)
+                subprocess.run(["pkill", "-9", "-f", "CarlaUnreal-Linux-Shipping"], check=False)
+                srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=150.0)
+                srv.__enter__()
+                env = _connect_env(town)
+                continue
             w_name, w_param = weathers[ep % len(weathers)]
             env.world.set_weather(w_param)
 
@@ -361,8 +397,14 @@ def collect_v5_unified_dataset(
                     f"[V5 Collect] ep={ep + 1}/{e_idx} town={town} weather={w_name} total_frames={total_frames}",
                     flush=True,
                 )
+            ep += 1
     finally:
-        env.close()
+        try:
+            env.close()
+        except Exception:
+            pass
+        if srv is not None:
+            srv.__exit__(None, None, None)
         if modal_volume and pending_sync:
             uploaded = sync_files_to_modal_volume(pending_sync, modal_volume, modal_remote_dir)
             print(
@@ -407,33 +449,19 @@ def main() -> None:
     steps_per_ep = args.steps_per_ep if args.steps_per_ep > 0 else int(cfg["steps_per_ep"])
     ep_end = None if args.ep_end < 0 else args.ep_end
 
-    if args.spawn_server:
-        with CarlaServerProcess(port=args.port, quality_level=None, startup_timeout_s=150.0):
-            res = collect_v5_unified_dataset(
-                output_dir=out_dir,
-                total_episodes=episodes,
-                steps_per_ep=steps_per_ep,
-                port=args.port,
-                config_path=args.config,
-                ep_start=args.ep_start,
-                ep_end=ep_end,
-                modal_volume=args.modal_volume,
-                modal_remote_dir=args.modal_remote_dir,
-                modal_sync_every=args.modal_sync_every,
-            )
-    else:
-        res = collect_v5_unified_dataset(
-            output_dir=out_dir,
-            total_episodes=episodes,
-            steps_per_ep=steps_per_ep,
-            port=args.port,
-            config_path=args.config,
-            ep_start=args.ep_start,
-            ep_end=ep_end,
-            modal_volume=args.modal_volume,
-            modal_remote_dir=args.modal_remote_dir,
-            modal_sync_every=args.modal_sync_every,
-        )
+    res = collect_v5_unified_dataset(
+        output_dir=out_dir,
+        total_episodes=episodes,
+        steps_per_ep=steps_per_ep,
+        port=args.port,
+        config_path=args.config,
+        ep_start=args.ep_start,
+        ep_end=ep_end,
+        modal_volume=args.modal_volume,
+        modal_remote_dir=args.modal_remote_dir,
+        modal_sync_every=args.modal_sync_every,
+        spawn_server=args.spawn_server,
+    )
     print("V5 COLLECT COMPLETE:", res, flush=True)
 
 
