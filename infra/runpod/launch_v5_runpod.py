@@ -236,9 +236,9 @@ def build_remote_command(
         install = (
             "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg && "
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "torch==2.5.1 torchvision==0.20.1 \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg} && "
-            "python3 -c \"import torch; assert torch.cuda.is_available(), torch.__version__\""
+            "python3 -c \"import torch, diffusers, transformers; assert torch.cuda.is_available(), torch.__version__\""
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
@@ -264,9 +264,9 @@ def build_remote_command(
     elif mode == "train_policy":
         install = (
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "torch==2.5.1 torchvision==0.20.1 \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm transformers accelerate peft bitsandbytes safetensors wandb scipy{modal_pkg} && "
-            "python3 -c \"import torch; assert torch.cuda.is_available(), torch.__version__\""
+            "python3 -c \"import torch, transformers; assert torch.cuda.is_available(), torch.__version__\""
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
