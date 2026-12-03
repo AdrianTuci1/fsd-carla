@@ -90,6 +90,8 @@ class System2ReasoningVLM(nn.Module):
                 torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
                 trust_remote_code=True,
             )
+            if hasattr(base, "use_kernels"):
+                base.use_kernels = False
             d_vlm = int(getattr(base.config, "hidden_size", getattr(getattr(base.config, "text_config", None), "hidden_size", 2048)))
             if hasattr(base, "gradient_checkpointing_enable"):
                 base.gradient_checkpointing_enable()
