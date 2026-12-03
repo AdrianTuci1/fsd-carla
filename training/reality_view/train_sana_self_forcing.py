@@ -226,6 +226,7 @@ def train_sana_self_forcing(
     modal_ckpt_vol: str = "",
     modal_sync_every_epochs: int = 2,
     resume: bool = False,
+    require_cuda: bool = False,
 ) -> dict:
     """Train Reality View V2: Stage 1 (MeanFlow Alignment) -> Stage 2 (Chunked Self-Forcing)."""
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -250,6 +251,8 @@ def train_sana_self_forcing(
         raise RuntimeError(f"No episodes with `drone_jpgs` found in {ds_dir}. Run data_collection.collect_v5_dataset first.")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if require_cuda and device.type != "cuda":
+        raise RuntimeError(f"CUDA required (--require-cuda), but torch {torch.__version__} reported no CUDA device.")
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
@@ -438,6 +441,7 @@ def main() -> None:
     parser.add_argument("--modal-ckpt-vol", default="")
     parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--require-cuda", action="store_true")
     parser.add_argument("--stub", action="store_true")
     args = parser.parse_args()
     res = train_sana_self_forcing(
@@ -449,6 +453,7 @@ def main() -> None:
         modal_ckpt_vol=args.modal_ckpt_vol,
         modal_sync_every_epochs=args.modal_sync_every_epochs,
         resume=args.resume,
+        require_cuda=args.require_cuda,
     )
     print("SANA-SF TRAIN DONE:", {k: v for k, v in res.items() if k != "history"}, flush=True)
 

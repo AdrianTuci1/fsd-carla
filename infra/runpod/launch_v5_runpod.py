@@ -235,8 +235,10 @@ def build_remote_command(
     elif mode == "train_reality":
         install = (
             "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg && "
-            "pip install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
-            f"pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg}"
+            "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
+            "torch==2.5.1 torchvision==0.20.1 \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            f"einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg} && "
+            "python3 -c \"import torch; assert torch.cuda.is_available(), torch.__version__\""
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
@@ -255,14 +257,16 @@ def build_remote_command(
             else ""
         )
         run_step = (
-            f"{pre_sync}python3 -u -m training.reality_view.train_sana_self_forcing --config configs/train_reality_sana.yaml"
+            f"{pre_sync}python3 -u -m training.reality_view.train_sana_self_forcing --config configs/train_reality_sana.yaml --require-cuda"
             f"{modal_args}{post_sync}"
         )
         log_file = "/workspace/train_reality_v2.log"
     elif mode == "train_policy":
         install = (
-            "pip install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
-            f"pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm transformers accelerate peft bitsandbytes safetensors wandb scipy{modal_pkg}"
+            "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
+            "torch==2.5.1 torchvision==0.20.1 \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            f"einops timm transformers accelerate peft bitsandbytes safetensors wandb scipy{modal_pkg} && "
+            "python3 -c \"import torch; assert torch.cuda.is_available(), torch.__version__\""
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
@@ -281,7 +285,7 @@ def build_remote_command(
             else ""
         )
         run_step = (
-            f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v2 --config configs/train_policy_v2_vla.yaml"
+            f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v2 --config configs/train_policy_v2_vla.yaml --require-cuda"
             f"{modal_args}{post_sync}"
         )
         log_file = "/workspace/train_policy_v2.log"

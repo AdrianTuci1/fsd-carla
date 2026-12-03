@@ -107,6 +107,7 @@ def train_vla_v2(
     modal_ckpt_vol: str = "",
     modal_sync_every_epochs: int = 2,
     resume: bool = False,
+    require_cuda: bool = False,
 ) -> dict:
     """Train DualSystemVLAPolicy on RunPod (or locally in stub mode) and export Shared UVE + VLA weights."""
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -128,6 +129,8 @@ def train_vla_v2(
     val_ds = UE58VLADataset(val_shards, frame_stride=int(t_cfg.get("frame_stride", 2)))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if require_cuda and device.type != "cuda":
+        raise RuntimeError(f"CUDA required (--require-cuda), but torch {torch.__version__} reported no CUDA device.")
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
@@ -331,6 +334,7 @@ def main() -> None:
     parser.add_argument("--modal-ckpt-vol", default="")
     parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--require-cuda", action="store_true")
     parser.add_argument("--stub-vlm", action="store_true")
     args = parser.parse_args()
     res = train_vla_v2(
@@ -341,6 +345,7 @@ def main() -> None:
         modal_ckpt_vol=args.modal_ckpt_vol,
         modal_sync_every_epochs=args.modal_sync_every_epochs,
         resume=args.resume,
+        require_cuda=args.require_cuda,
     )
     print("VLA V2 TRAIN DONE:", {k: v for k, v in res.items() if k != "history"}, flush=True)
 
