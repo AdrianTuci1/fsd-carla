@@ -66,25 +66,39 @@ class DCAE32xWrapper(nn.Module):
         self.vae.eval()
 
     @torch.no_grad()
-    def encode(self, frames_01: torch.Tensor) -> torch.Tensor:
-        """Encode [B, 3, F, H, W] in [0, 1] -> [B, C_lat, F, H//32, W//32]."""
+    def encode(self, frames_01: torch.Tensor, micro_batch: int = 2) -> torch.Tensor:
+        """Encode [B, 3, F, H, W] in [0, 1] -> [B, C_lat, F, H//32, W//32] in micro-batches."""
         b, c, f, h, w = frames_01.shape
         x = (frames_01 * 2.0 - 1.0).permute(0, 2, 1, 3, 4).reshape(b * f, c, h, w)
         if self.stub:
             z = self.vae.encode(x)
         else:
-            z = self.vae.encode(x).latent * self.scaling_factor
+            mb = max(1, int(micro_batch))
+            zs = [self.vae.encode(x[i : i + mb]).latent * self.scaling_factor for i in range(0, x.shape[0], mb)]
+            z = torch.cat(zs, dim=0)
         _, cz, hz, wz = z.shape
         return z.reshape(b, f, cz, hz, wz).permute(0, 2, 1, 3, 4)
 
-    def decode(self, latents: torch.Tensor) -> torch.Tensor:
+    def decode(self, latents: torch.Tensor, micro_batch: int = 2) -> torch.Tensor:
         """Decode [B, C_lat, F, Hl, Wl] -> [B, 3, F, Hl*32, Wl*32] in [0, 1]."""
         b, cz, f, hz, wz = latents.shape
         x = latents.permute(0, 2, 1, 3, 4).reshape(b * f, cz, hz, wz)
         if self.stub:
             rec = self.vae.decode(x)
         else:
-            rec = self.vae.decode(x / self.scaling_factor).sample
+            mb = max(1, int(micro_batch))
+
+            def _dec(chunk: torch.Tensor) -> torch.Tensor:
+                return self.vae.decode(chunk / self.scaling_factor).sample
+
+            recs = []
+            for i in range(0, x.shape[0], mb):
+                chunk = x[i : i + mb]
+                if torch.is_grad_enabled() and chunk.requires_grad:
+                    recs.append(torch.utils.checkpoint.checkpoint(_dec, chunk, use_reentrant=False))
+                else:
+                    recs.append(_dec(chunk))
+            rec = torch.cat(recs, dim=0)
         _, c, h, w = rec.shape
         return ((rec.reshape(b, f, c, h, w).permute(0, 2, 1, 3, 4) + 1.0) * 0.5).clamp(0.0, 1.0)
 
@@ -494,9 +508,30 @@ class SanaSelfForcingRealityView(nn.Module):
             dt = (1.0 - t_start) / max(1, num_steps)
             for st in range(max(1, num_steps)):
                 t_val = torch.full((b,), t_start + st * dt, device=z.device, dtype=z.dtype)
-                v_pred, step_cache = self.predict_chunk_velocity(
-                    z, t_val, u_ck, k_ck, prev_latent=prev_lat, cam_pose=cam_pose, kv_cache=kv_cache
-                )
+                if self.training and torch.is_grad_enabled():
+                    step_cache_box: list = []
+
+                    def _step_fn(
+                        z_in: torch.Tensor,
+                        t_in: torch.Tensor,
+                        u_in: torch.Tensor,
+                        k_in: torch.Tensor,
+                        ck_kv=kv_cache,
+                        ck_prev=prev_lat,
+                    ) -> torch.Tensor:
+                        vp, sc = self.predict_chunk_velocity(
+                            z_in, t_in, u_in, k_in, prev_latent=ck_prev, cam_pose=cam_pose, kv_cache=ck_kv
+                        )
+                        step_cache_box.clear()
+                        step_cache_box.append(sc)
+                        return vp
+
+                    v_pred = torch.utils.checkpoint.checkpoint(_step_fn, z, t_val, u_ck, k_ck, use_reentrant=False)
+                    step_cache = step_cache_box[0] if step_cache_box else kv_cache
+                else:
+                    v_pred, step_cache = self.predict_chunk_velocity(
+                        z, t_val, u_ck, k_ck, prev_latent=prev_lat, cam_pose=cam_pose, kv_cache=kv_cache
+                    )
                 z = z + dt * v_pred
                 if st == max(1, num_steps) - 1:
                     kv_cache = step_cache

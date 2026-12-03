@@ -315,6 +315,11 @@ def train_sana_self_forcing(
         if resume and stage_idx < resumed_stage_idx:
             print(f"[SANA-SF] Skipping completed {stage_name}", flush=True)
             continue
+        if stage_idx > 0 and use_amp:
+            import gc
+
+            gc.collect()
+            torch.cuda.empty_cache()
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr_val, weight_decay=float(t_cfg.get("weight_decay", 1e-2)))
         start_ep = (resumed_ep + 1) if (resume and stage_idx == resumed_stage_idx) else 1
         for ep in range(start_ep, epochs + 1):
