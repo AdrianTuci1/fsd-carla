@@ -35,7 +35,7 @@ MODE_DEFAULTS = {
         "container_disk_gb": 80,
     },
     "train_reality": {
-        "gpu": "NVIDIA A100 80GB PCIe",
+        "gpu": "NVIDIA A100-SXM4-80GB",
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "pod_name": "fsd-carla-v5-reality",
         "min_vcpu": 8,
@@ -43,7 +43,7 @@ MODE_DEFAULTS = {
         "container_disk_gb": 40,
     },
     "train_policy": {
-        "gpu": "NVIDIA A100 80GB PCIe",
+        "gpu": "NVIDIA A100-SXM4-80GB",
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "pod_name": "fsd-carla-v5-policy",
         "min_vcpu": 8,
@@ -234,6 +234,7 @@ def build_remote_command(
         log_file = "/workspace/collect_v5.log"
     elif mode == "train_reality":
         install = (
+            "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg && "
             "pip install --no-cache-dir -q torch==2.5.1 torchvision==0.20.1 --index-url https://download.pytorch.org/whl/cu124 && "
             f"pip install --no-cache-dir -q 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg}"
         )

@@ -44,7 +44,7 @@ class System2ReasoningVLM(nn.Module):
 
     def __init__(
         self,
-        model_id: str = "HuggingFaceTB/SmolVLM2-2.2B-Instruct",
+        model_id: str = "Qwen/Qwen2.5-3B-Instruct",
         uve_dim: int = 256,
         d_out: int = 256,
         num_intent_tokens: int = 16,

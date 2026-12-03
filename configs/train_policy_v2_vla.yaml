@@ -7,7 +7,7 @@ model:
   backbone_name: convnext_tiny
   pretrained_backbone: true
   uve_dim: 256
-  vlm_model_id: HuggingFaceTB/SmolVLM2-2.2B-Instruct
+  vlm_model_id: Qwen/Qwen2.5-3B-Instruct
   expert_preset: prod_40m
   num_intent_tokens: 16
   num_waypoints: 16
