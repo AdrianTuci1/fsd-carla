@@ -237,8 +237,9 @@ def build_remote_command(
             "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg && "
             "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg} && "
+            "pip install --no-cache-dir -q --force-reinstall --extra-index-url https://download.pytorch.org/whl/cu124 \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" && "
             "python3 -c \"import torch, diffusers, transformers; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
         )
         pre_sync = (
@@ -266,8 +267,9 @@ def build_remote_command(
         install = (
             "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm transformers accelerate peft bitsandbytes safetensors wandb scipy{modal_pkg} && "
+            "pip install --no-cache-dir -q --force-reinstall --extra-index-url https://download.pytorch.org/whl/cu124 \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" && "
             "python3 -c \"import torch, transformers; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
         )
         pre_sync = (
