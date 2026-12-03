@@ -91,6 +91,10 @@ class System2ReasoningVLM(nn.Module):
                 trust_remote_code=True,
             )
             d_vlm = int(getattr(base.config, "hidden_size", getattr(getattr(base.config, "text_config", None), "hidden_size", 2048)))
+            if hasattr(base, "gradient_checkpointing_enable"):
+                base.gradient_checkpointing_enable()
+            if hasattr(base, "enable_input_require_grads"):
+                base.enable_input_require_grads()
             lora_cfg = LoraConfig(
                 r=lora_r,
                 lora_alpha=lora_alpha,

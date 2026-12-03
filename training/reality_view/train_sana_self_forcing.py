@@ -200,12 +200,32 @@ def benchmark_and_render_sana(
     }
 
 
+def _sync_dir_to_modal(local_dir: Path, volume_name: str, remote_dir: str) -> None:
+    """Sync checkpoints/metrics to persistent Modal Volume (best-effort, non-fatal)."""
+    if not volume_name:
+        return
+    clean_remote = "/" + remote_dir.strip("/")
+    res = subprocess.run(
+        ["modal", "volume", "put", volume_name, str(local_dir), clean_remote, "--force"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        print(f"[SANA-SF Modal] Synced {local_dir} -> modal://{volume_name}{clean_remote}", flush=True)
+    else:
+        print(f"[SANA-SF Modal][WARN] Sync failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()}", flush=True)
+
+
 def train_sana_self_forcing(
     config_path: str | Path = "configs/train_reality_sana.yaml",
     dataset_dir: str | Path | None = None,
     out_dir: str | Path | None = None,
     uve_ckpt: str | Path | None = None,
     stub: bool = False,
+    modal_ckpt_vol: str = "",
+    modal_sync_every_epochs: int = 2,
+    resume: bool = False,
 ) -> dict:
     """Train Reality View V2: Stage 1 (MeanFlow Alignment) -> Stage 2 (Chunked Self-Forcing)."""
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -233,7 +253,9 @@ def train_sana_self_forcing(
     use_amp = device.type == "cuda"
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    train_loader = DataLoader(train_ds, batch_size=int(t_cfg.get("batch_size", 4)), shuffle=True, num_workers=int(t_cfg.get("num_workers", 4)) if use_amp else 0, drop_last=True)
+    nw = int(t_cfg.get("num_workers", 4)) if use_amp else 0
+    train_loader = DataLoader(train_ds, batch_size=int(t_cfg.get("batch_size", 4)), shuffle=True, num_workers=nw, pin_memory=use_amp, drop_last=True)
+    val_loader = DataLoader(val_ds, batch_size=int(t_cfg.get("batch_size", 4)), shuffle=False, num_workers=min(2, nw), pin_memory=use_amp)
 
     uve = UniversalVisionEncoder(
         name=str(m_cfg.get("uve_backbone_name", "convnext_tiny")),
@@ -258,23 +280,52 @@ def train_sana_self_forcing(
     ).to(device)
 
     ckpt_path = out_root / "reality_view_sana_sf_best.pt"
+    last_path = out_root / "reality_view_sana_sf_last.pt"
     history: list[dict] = []
     best_loss = float("inf")
+    resumed_stage_idx = 0
+    resumed_ep = 0
 
-    for stage_name, epochs, lr_val, use_sf in (
+    if resume and last_path.is_file():
+        ckpt = torch.load(last_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=False)
+        best_loss = float(ckpt.get("best_loss", float("inf")))
+        resumed_stage_idx = int(ckpt.get("stage_idx", 0))
+        resumed_ep = int(ckpt.get("epoch", 0))
+        history = list(ckpt.get("history", []))
+        print(f"[SANA-SF] Resumed from {last_path}: stage_idx={resumed_stage_idx} ep={resumed_ep} best_loss={best_loss:.4f}", flush=True)
+
+    wb_proj = t_cfg.get("wandb_project")
+    if wb_proj and not stub:
+        try:
+            import wandb
+
+            wandb.init(project=str(wb_proj), name="reality-v2-sana-sf", config=cfg)
+        except Exception:
+            wb_proj = None
+
+    n_batches = max(1, len(train_loader))
+    for stage_idx, (stage_name, epochs, lr_val, use_sf) in enumerate((
         ("stage1_meanflow", int(t_cfg.get("stage1_epochs", 6)), float(t_cfg.get("lr_stage1", 1.5e-4)), False),
         ("stage2_self_forcing", int(t_cfg.get("stage2_epochs", 4)), float(t_cfg.get("lr_stage2", 6.0e-5)), True),
-    ):
+    )):
+        if resume and stage_idx < resumed_stage_idx:
+            print(f"[SANA-SF] Skipping completed {stage_name}", flush=True)
+            continue
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr_val, weight_decay=float(t_cfg.get("weight_decay", 1e-2)))
-        for ep in range(1, epochs + 1):
+        start_ep = (resumed_ep + 1) if (resume and stage_idx == resumed_stage_idx) else 1
+        for ep in range(start_ep, epochs + 1):
             t0 = time.perf_counter()
             model.train()
             tot_l = 0.0
+            win_l = 0.0
+            win_n = 0
             steps = 0
+            step_t0 = time.perf_counter()
             for batch in train_loader:
-                rgb_seq = batch["rgb_seq"].to(device)
-                drone_f = batch["drone_frames"].to(device)
-                kins = batch["kinematics"].to(device)
+                rgb_seq = batch["rgb_seq"].to(device, non_blocking=True)
+                drone_f = batch["drone_frames"].to(device, non_blocking=True)
+                kins = batch["kinematics"].to(device, non_blocking=True)
                 u_toks = _encode_uve_tokens(uve, rgb_seq, chunk_f, 2 if use_sf else 1)
 
                 opt.zero_grad(set_to_none=True)
@@ -289,23 +340,92 @@ def train_sana_self_forcing(
                         loss, stats = model.compute_meanflow_loss(
                             drone_f[:, :, :chunk_f], u_toks[:, 0], kins[:, :chunk_f]
                         )
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite loss in {stage_name} ep={ep} step={steps + 1}: {stats}")
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(t_cfg.get("grad_clip_norm", 1.0)))
                 opt.step()
-                tot_l += float(loss.item())
+                lv = float(loss.item())
+                tot_l += lv
+                win_l += lv
+                win_n += 1
                 steps += 1
 
+                if steps in (1, 25, 50) or steps % 100 == 0:
+                    vram_gb = float(torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)) if use_amp else 0.0
+                    dt_s = time.perf_counter() - step_t0
+                    print(
+                        f"[SANA-SF {stage_name} Ep {ep}/{epochs} Step {steps}/{n_batches}] "
+                        f"loss={win_l / max(1, win_n):.4f} step_s={dt_s:.2f} vram={vram_gb:.1f}GB",
+                        flush=True,
+                    )
+                    win_l = 0.0
+                    win_n = 0
+                    step_t0 = time.perf_counter()
+
+            model.eval()
+            val_l = 0.0
+            val_steps = 0
+            with torch.no_grad():
+                for vi, vbatch in enumerate(val_loader):
+                    if vi >= 40:
+                        break
+                    rgb_v = vbatch["rgb_seq"].to(device, non_blocking=True)
+                    drone_v = vbatch["drone_frames"].to(device, non_blocking=True)
+                    kins_v = vbatch["kinematics"].to(device, non_blocking=True)
+                    u_v = _encode_uve_tokens(uve, rgb_v, chunk_f, 2 if use_sf else 1)
+                    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                        if use_sf:
+                            vl, _ = model.compute_self_forcing_loss(
+                                drone_v, u_v, kins_v, chunk_frames=chunk_f, num_chunks=2,
+                                num_steps=int(m_cfg.get("num_sample_steps", 2)),
+                                warm_start_sigma=float(m_cfg.get("warm_start_sigma", 0.35)),
+                            )
+                        else:
+                            vl, _ = model.compute_meanflow_loss(drone_v[:, :, :chunk_f], u_v[:, 0], kins_v[:, :chunk_f])
+                    val_l += float(vl.item())
+                    val_steps += 1
+
             mean_l = tot_l / max(1, steps)
-            row = {"stage": stage_name, "epoch": ep, "loss": round(mean_l, 4), "sec": round(time.perf_counter() - t0, 1)}
+            mean_val = val_l / max(1, val_steps) if val_steps > 0 else mean_l
+            row = {
+                "stage": stage_name,
+                "epoch": ep,
+                "train_loss": round(mean_l, 4),
+                "val_loss": round(mean_val, 4),
+                "sec": round(time.perf_counter() - t0, 1),
+            }
             history.append(row)
             print(f"[SANA-SF {stage_name} Ep {ep}/{epochs}] {row}", flush=True)
-            if math.isfinite(mean_l) and mean_l <= best_loss:
-                best_loss = mean_l
+            if wb_proj:
+                import wandb
+
+                wandb.log({"sana_sf/train_loss": mean_l, "sana_sf/val_loss": mean_val, "sana_sf/epoch": ep})
+
+            if math.isfinite(mean_val) and mean_val <= best_loss:
+                best_loss = mean_val
                 torch.save({"model": model.state_dict(), "config": {**m_cfg, "stub": stub}, "metrics": row}, ckpt_path)
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "config": {**m_cfg, "stub": stub},
+                    "best_loss": best_loss,
+                    "stage_idx": stage_idx,
+                    "epoch": ep,
+                    "history": history,
+                },
+                last_path,
+            )
+            (out_root / "sana_sf_metrics.json").write_text(json.dumps({"best_loss": best_loss, "history": history}, indent=2), encoding="utf-8")
+
+            if modal_ckpt_vol and modal_sync_every_epochs > 0 and (ep % modal_sync_every_epochs == 0 or ep == epochs):
+                _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
 
     bench = benchmark_and_render_sana(model, uve, val_ds, device, out_root, drone_hw)  # type: ignore[arg-type]
     summary = {"best_loss": best_loss, "ckpt": str(ckpt_path), "benchmark": bench, "history": history}
     (out_root / "sana_sf_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if modal_ckpt_vol:
+        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
     return summary
 
 
@@ -315,6 +435,9 @@ def main() -> None:
     parser.add_argument("--dataset-dir", default="")
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--uve-ckpt", default="")
+    parser.add_argument("--modal-ckpt-vol", default="")
+    parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stub", action="store_true")
     args = parser.parse_args()
     res = train_sana_self_forcing(
@@ -323,6 +446,9 @@ def main() -> None:
         out_dir=args.out_dir or None,
         uve_ckpt=args.uve_ckpt or None,
         stub=args.stub,
+        modal_ckpt_vol=args.modal_ckpt_vol,
+        modal_sync_every_epochs=args.modal_sync_every_epochs,
+        resume=args.resume,
     )
     print("SANA-SF TRAIN DONE:", {k: v for k, v in res.items() if k != "history"}, flush=True)
 

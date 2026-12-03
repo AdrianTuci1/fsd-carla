@@ -21,9 +21,9 @@ model:
 training:
   stage1_epochs: 6
   stage2_epochs: 4
-  batch_size: 4
+  batch_size: 6
   num_workers: 6
-  frame_stride: 2
+  frame_stride: 3
   lr_stage1: 1.5e-4
   lr_stage2: 6.0e-5
   weight_decay: 1.0e-2

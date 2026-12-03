@@ -240,6 +240,12 @@ def build_remote_command(
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
+            f"(modal volume get {modal_ckpt_vol} /reality_view_v2 /workspace/checkpoints/ --force || true) && "
+            if modal_sync
+            else ""
+        )
+        modal_args = (
+            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 2 --resume"
             if modal_sync
             else ""
         )
@@ -250,7 +256,7 @@ def build_remote_command(
         )
         run_step = (
             f"{pre_sync}python3 -u -m training.reality_view.train_sana_self_forcing --config configs/train_reality_sana.yaml"
-            f"{post_sync}"
+            f"{modal_args}{post_sync}"
         )
         log_file = "/workspace/train_reality_v2.log"
     elif mode == "train_policy":
@@ -260,6 +266,12 @@ def build_remote_command(
         )
         pre_sync = (
             f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
+            f"(modal volume get {modal_ckpt_vol} /driving_policy_v2 /workspace/checkpoints/ --force || true) && "
+            if modal_sync
+            else ""
+        )
+        modal_args = (
+            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 2 --resume"
             if modal_sync
             else ""
         )
@@ -270,7 +282,7 @@ def build_remote_command(
         )
         run_step = (
             f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v2 --config configs/train_policy_v2_vla.yaml"
-            f"{post_sync}"
+            f"{modal_args}{post_sync}"
         )
         log_file = "/workspace/train_policy_v2.log"
     else:

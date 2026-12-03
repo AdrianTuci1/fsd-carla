@@ -192,8 +192,19 @@ class UVEMultiCamConditioner(nn.Module):
         return cond_seq, kin_vec
 
 
+def _pos_emb_2d(h: int, w: int, dim: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """2D sinusoidal spatial positional embedding [1, 1, H*W, dim]."""
+    half = dim // 2
+    ys = torch.arange(h, device=device, dtype=torch.float32)
+    xs = torch.arange(w, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    ey = _sinusoid_emb(gy.reshape(-1), half)
+    ex = _sinusoid_emb(gx.reshape(-1), dim - half)
+    return torch.cat([ey, ex], dim=-1).to(dtype).unsqueeze(0).unsqueeze(0)
+
+
 class _LinearSpatialDiTBlock(nn.Module):
-    """Memory-efficient Linear-Attention Spatial + Cross-Attention + MLP block (SANA style)."""
+    """SANA-style spatial Linear Attention + Multi-Cam Cross-Attention + 3x3 MixFFN."""
 
     def __init__(self, d_model: int, n_heads: int = 8) -> None:
         super().__init__()
@@ -207,11 +218,10 @@ class _LinearSpatialDiTBlock(nn.Module):
         self.ca = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_mlp = nn.LayerNorm(d_model)
         self.adaln = nn.Sequential(nn.SiLU(), nn.Linear(d_model, d_model * 4))
-        self.mlp = nn.Sequential(
-            nn.Linear(d_model, d_model * 4),
-            nn.GELU(),
-            nn.Linear(d_model * 4, d_model),
-        )
+        self.fc1 = nn.Linear(d_model, d_model * 4)
+        self.dwconv = nn.Conv2d(d_model * 4, d_model * 4, kernel_size=3, padding=1, groups=d_model * 4)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(d_model * 4, d_model)
 
     def _linear_attn(self, x_bf_hw_d: torch.Tensor) -> torch.Tensor:
         b, f, hw, d = x_bf_hw_d.shape
@@ -227,14 +237,25 @@ class _LinearSpatialDiTBlock(nn.Module):
         out = (z / denom).transpose(1, 2).reshape(b * f, hw, d)
         return self.proj(out).reshape(b, f, hw, d)
 
-    def forward(self, x: torch.Tensor, cond_seq: torch.Tensor, mod_vec: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_seq: torch.Tensor,
+        mod_vec: torch.Tensor,
+        hw_shape: tuple[int, int] | None = None,
+    ) -> torch.Tensor:
         b, f, hw, d = x.shape
         sh1, sc1, sh2, sc2 = [m.unsqueeze(2) for m in self.adaln(mod_vec).chunk(4, dim=-1)]
         x = x + self._linear_attn(self.norm1(x) * (1.0 + sc1) + sh1)
         ca_in = self.norm_ca(x).reshape(b, f * hw, d)
         ca_out, _ = self.ca(ca_in, cond_seq, cond_seq, need_weights=False)
         x = x + ca_out.reshape(b, f, hw, d)
-        x = x + self.mlp(self.norm_mlp(x) * (1.0 + sc2) + sh2)
+        h = self.fc1(self.norm_mlp(x) * (1.0 + sc2) + sh2)
+        if hw_shape is not None and hw_shape[0] * hw_shape[1] == hw:
+            hl, wl = hw_shape
+            h2d = h.reshape(b * f, hl, wl, -1).permute(0, 3, 1, 2)
+            h = self.dwconv(h2d).permute(0, 2, 3, 1).reshape(b, f, hw, -1)
+        x = x + self.fc2(self.act(h))
         return x
 
 
@@ -262,12 +283,32 @@ class SanaSelfForcingRealityView(nn.Module):
 
         self.dcae = DCAE32xWrapper(model_id=sana_model_id, latent_channels=latent_channels, stub=stub)
         self.pretrained_sana = None
+        self.sana_cond_proj = None
+        self.sana_has_guidance = False
         if not self.stub:
             try:
                 from diffusers import SanaTransformer2DModel
+                from peft import LoraConfig, get_peft_model
 
-                self.pretrained_sana = SanaTransformer2DModel.from_pretrained(
-                    sana_model_id, subfolder="transformer"
+                base_sana = SanaTransformer2DModel.from_pretrained(
+                    sana_model_id,
+                    subfolder="transformer",
+                    torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+                )
+                cap_dim = int(getattr(base_sana.config, "caption_channels", 2304))
+                self.sana_has_guidance = bool(getattr(base_sana.config, "guidance_embeds", False))
+                if hasattr(base_sana, "enable_gradient_checkpointing"):
+                    base_sana.enable_gradient_checkpointing()
+                lora_cfg = LoraConfig(
+                    r=16,
+                    lora_alpha=32,
+                    lora_dropout=0.05,
+                    target_modules=["to_q", "to_k", "to_v", "to_out.0"],
+                )
+                self.pretrained_sana = get_peft_model(base_sana, lora_cfg)
+                self.sana_cond_proj = nn.Sequential(
+                    nn.LayerNorm(d_model),
+                    nn.Linear(d_model, cap_dim),
                 )
             except Exception as exc:
                 print(f"[RealityViewV2] SanaTransformer2DModel unavailable ({exc}); using standalone Linear-DiT.", flush=True)
@@ -302,22 +343,46 @@ class SanaSelfForcingRealityView(nn.Module):
         else:
             anchor = prev_latent[:, :, -1:, :, :].expand(-1, -1, f, -1, -1)
 
+        cond_seq, kin_vec = self.conditioner(uve_tokens, kinematics, cam_pose=cam_pose)
+
+        # 1. Pretrained SANA-Sprint 0.6B spatial prior (LoRA-adapted) when loaded
+        v_base = None
+        if self.pretrained_sana is not None and self.sana_cond_proj is not None:
+            sana_dtype = next(self.pretrained_sana.parameters()).dtype
+            z_bf = z_noisy.permute(0, 2, 1, 3, 4).reshape(b * f, c, hl, wl).to(sana_dtype)
+            sana_cond = self.sana_cond_proj(cond_seq).unsqueeze(1).expand(-1, f, -1, -1).reshape(b * f, cond_seq.shape[1], -1).to(sana_dtype)
+            t_bf = ((1.0 - t.float().clamp(0.0, 1.0)) * 1000.0).unsqueeze(1).expand(b, f).reshape(b * f).to(sana_dtype)
+            sana_kwargs: dict[str, Any] = {
+                "hidden_states": z_bf,
+                "encoder_hidden_states": sana_cond,
+                "timestep": t_bf,
+                "return_dict": False,
+            }
+            if self.sana_has_guidance:
+                sana_kwargs["guidance"] = torch.full((b * f,), 4.5, device=z_noisy.device, dtype=sana_dtype)
+            v_sana = self.pretrained_sana(**sana_kwargs)[0].to(z_noisy.dtype)
+            v_base = v_sana.reshape(b, f, c, hl, wl).permute(0, 2, 1, 3, 4)
+
+        # 2. Spatio-temporal warm-start + KV-Cache DiT refinement with 2D spatial + 1D temporal pos embeddings
         z_cat = torch.cat([z_noisy, anchor], dim=1).permute(0, 2, 1, 3, 4).reshape(b * f, c * 2, hl, wl)
         h = self.in_proj(z_cat).flatten(2).transpose(1, 2).reshape(b, f, hl * wl, self.d_model)
+        h = h + _pos_emb_2d(hl, wl, self.d_model, h.device, h.dtype)
+        t_pos = _sinusoid_emb(torch.arange(f, device=h.device, dtype=torch.float32), self.d_model).to(h.dtype)
+        h = h + t_pos.unsqueeze(0).unsqueeze(2)
 
-        cond_seq, kin_vec = self.conditioner(uve_tokens, kinematics, cam_pose=cam_pose)
         t_vec = self.time_mlp(_sinusoid_emb(t, self.d_model)).unsqueeze(1)
         mod_vec = kin_vec + t_vec
 
         new_cache: list[tuple[torch.Tensor, torch.Tensor]] = []
         for idx, (s_blk, t_blk) in enumerate(zip(self.spatial_blocks, self.temporal_blocks)):
-            h = s_blk(h, cond_seq, mod_vec)
+            h = s_blk(h, cond_seq, mod_vec, hw_shape=(hl, wl))
             blk_cache = kv_cache[idx] if kv_cache is not None and idx < len(kv_cache) else None
             h, next_kv = t_blk(h, kv_cache=blk_cache)
             new_cache.append(next_kv)
 
         h = self.norm_out(h).reshape(b * f, hl, wl, self.d_model).permute(0, 3, 1, 2)
-        v_pred = self.out_proj(h).reshape(b, f, c, hl, wl).permute(0, 2, 1, 3, 4)
+        v_delta = self.out_proj(h).reshape(b, f, c, hl, wl).permute(0, 2, 1, 3, 4)
+        v_pred = v_base + v_delta if v_base is not None else v_delta
         return v_pred, new_cache
 
     @torch.no_grad()

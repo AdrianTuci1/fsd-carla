@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import subprocess
 import time
 from pathlib import Path
 
@@ -80,12 +81,32 @@ class UE58VLADataset(Dataset):
         }
 
 
+def _sync_dir_to_modal(local_dir: Path, volume_name: str, remote_dir: str) -> None:
+    """Sync checkpoints/metrics to persistent Modal Volume (best-effort, non-fatal)."""
+    if not volume_name:
+        return
+    clean_remote = "/" + remote_dir.strip("/")
+    res = subprocess.run(
+        ["modal", "volume", "put", volume_name, str(local_dir), clean_remote, "--force"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        print(f"[VLA V2 Modal] Synced {local_dir} -> modal://{volume_name}{clean_remote}", flush=True)
+    else:
+        print(f"[VLA V2 Modal][WARN] Sync failed (rc={res.returncode}): {(res.stderr or res.stdout).strip()}", flush=True)
+
+
 def train_vla_v2(
     config_path: str | Path = "configs/train_policy_v2_vla.yaml",
     dataset_dir: str | Path | None = None,
     out_dir: str | Path | None = None,
     sensors_yaml: str | Path = "configs/sensors.yaml",
     stub_vlm: bool = False,
+    modal_ckpt_vol: str = "",
+    modal_sync_every_epochs: int = 2,
+    resume: bool = False,
 ) -> dict:
     """Train DualSystemVLAPolicy on RunPod (or locally in stub mode) and export Shared UVE + VLA weights."""
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -153,10 +174,12 @@ def train_vla_v2(
         weight_decay=float(t_cfg.get("weight_decay", 1e-2)),
     )
     epochs = int(t_cfg.get("epochs", 8))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * max(1, len(train_loader))), eta_min=1e-6)
+    grad_accum = max(1, int(t_cfg.get("grad_accum_steps", 1)))
+    opt_steps_per_ep = max(1, math.ceil(len(train_loader) / grad_accum))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs * opt_steps_per_ep), eta_min=1e-6)
 
     wb_proj = t_cfg.get("wandb_project")
-    if wb_proj:
+    if wb_proj and not stub_vlm:
         try:
             import wandb
 
@@ -165,36 +188,77 @@ def train_vla_v2(
             wb_proj = None
 
     best_val = float("inf")
+    start_ep = 1
     history: list[dict] = []
     ckpt_path = out_root / "policy_vla_v2_best.pt"
+    last_path = out_root / "policy_vla_v2_last.pt"
     uve_path = out_root / "shared_uve_best.pt"
 
-    for ep in range(1, epochs + 1):
+    if resume and last_path.is_file():
+        ckpt = torch.load(last_path, map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model"], strict=False)
+        if "opt" in ckpt:
+            opt.load_state_dict(ckpt["opt"])
+        if "sched" in ckpt:
+            sched.load_state_dict(ckpt["sched"])
+        best_val = float(ckpt.get("best_val_loss", float("inf")))
+        start_ep = int(ckpt.get("epoch", 0)) + 1
+        history = list(ckpt.get("history", []))
+        print(f"[VLA V2] Resumed from {last_path}: start_ep={start_ep} best_val={best_val:.4f}", flush=True)
+
+    n_batches = max(1, len(train_loader))
+    for ep in range(start_ep, epochs + 1):
         t0 = time.perf_counter()
         model.train()
         tr_loss = 0.0
+        win_l = 0.0
+        win_wp = 0.0
+        win_ctrl = 0.0
+        win_n = 0
         steps = 0
+        step_t0 = time.perf_counter()
+        opt.zero_grad(set_to_none=True)
         for batch in train_loader:
-            opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 loss, stats = model.compute_loss(
-                    rgb_6cam=batch["rgb_6cam"].to(device),
-                    gt_waypoints=batch["gt_wps"].to(device),
-                    gt_controls=batch["gt_controls"].to(device),
-                    gt_speed=batch["gt_speed"].to(device),
-                    gt_stop=batch["gt_stop"].to(device),
-                    route_waypoints=batch["route"].to(device),
-                    ego_speed=batch["ego_speed"].to(device),
+                    rgb_6cam=batch["rgb_6cam"].to(device, non_blocking=True),
+                    gt_waypoints=batch["gt_wps"].to(device, non_blocking=True),
+                    gt_controls=batch["gt_controls"].to(device, non_blocking=True),
+                    gt_speed=batch["gt_speed"].to(device, non_blocking=True),
+                    gt_stop=batch["gt_stop"].to(device, non_blocking=True),
+                    route_waypoints=batch["route"].to(device, non_blocking=True),
+                    ego_speed=batch["ego_speed"].to(device, non_blocking=True),
                     cam_rays=rays,
-                    nav_command_ids=batch["nav_id"].to(device),
-                    gt_risk=batch["gt_risk"].to(device),
+                    nav_command_ids=batch["nav_id"].to(device, non_blocking=True),
+                    gt_risk=batch["gt_risk"].to(device, non_blocking=True),
                 )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), float(t_cfg.get("grad_clip_norm", 1.0)))
-            opt.step()
-            sched.step()
-            tr_loss += stats["total"]
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"Non-finite loss in VLA V2 ep={ep} step={steps + 1}: {stats}")
+            (loss / float(grad_accum)).backward()
             steps += 1
+            if steps % grad_accum == 0 or steps == n_batches:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), float(t_cfg.get("grad_clip_norm", 1.0)))
+                opt.step()
+                sched.step()
+                opt.zero_grad(set_to_none=True)
+            tr_loss += stats["total"]
+            win_l += stats["total"]
+            win_wp += stats.get("wp", 0.0)
+            win_ctrl += stats.get("ctrl", 0.0)
+            win_n += 1
+
+            if steps in (1, 25, 50) or steps % 100 == 0:
+                vram_gb = float(torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)) if use_amp else 0.0
+                dt_s = time.perf_counter() - step_t0
+                print(
+                    f"[VLA V2 Ep {ep}/{epochs} Step {steps}/{n_batches}] "
+                    f"loss={win_l / max(1, win_n):.4f} wp={win_wp / max(1, win_n):.4f} "
+                    f"ctrl={win_ctrl / max(1, win_n):.4f} step_s={dt_s:.2f} vram={vram_gb:.1f}GB",
+                    flush=True,
+                )
+                win_l = win_wp = win_ctrl = 0.0
+                win_n = 0
+                step_t0 = time.perf_counter()
 
         model.eval()
         v_loss = 0.0
@@ -203,16 +267,16 @@ def train_vla_v2(
             for batch in val_loader:
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     _, v_stats = model.compute_loss(
-                        rgb_6cam=batch["rgb_6cam"].to(device),
-                        gt_waypoints=batch["gt_wps"].to(device),
-                        gt_controls=batch["gt_controls"].to(device),
-                        gt_speed=batch["gt_speed"].to(device),
-                        gt_stop=batch["gt_stop"].to(device),
-                        route_waypoints=batch["route"].to(device),
-                        ego_speed=batch["ego_speed"].to(device),
+                        rgb_6cam=batch["rgb_6cam"].to(device, non_blocking=True),
+                        gt_waypoints=batch["gt_wps"].to(device, non_blocking=True),
+                        gt_controls=batch["gt_controls"].to(device, non_blocking=True),
+                        gt_speed=batch["gt_speed"].to(device, non_blocking=True),
+                        gt_stop=batch["gt_stop"].to(device, non_blocking=True),
+                        route_waypoints=batch["route"].to(device, non_blocking=True),
+                        ego_speed=batch["ego_speed"].to(device, non_blocking=True),
                         cam_rays=rays,
-                        nav_command_ids=batch["nav_id"].to(device),
-                        gt_risk=batch["gt_risk"].to(device),
+                        nav_command_ids=batch["nav_id"].to(device, non_blocking=True),
+                        gt_risk=batch["gt_risk"].to(device, non_blocking=True),
                     )
                 v_loss += v_stats["total"]
                 v_steps += 1
@@ -234,9 +298,28 @@ def train_vla_v2(
             best_val = row["val_loss"]
             torch.save({"model": model.state_dict(), "config": cfg, "metrics": row}, ckpt_path)
             torch.save({"uve": model.uve.state_dict(), "config": m_cfg}, uve_path)
+        torch.save(
+            {
+                "model": model.state_dict(),
+                "opt": opt.state_dict(),
+                "sched": sched.state_dict(),
+                "best_val_loss": best_val,
+                "epoch": ep,
+                "history": history,
+            },
+            last_path,
+        )
+        (out_root / "vla_v2_metrics.json").write_text(
+            json.dumps({"best_val_loss": best_val, "ckpt": str(ckpt_path), "uve_ckpt": str(uve_path), "history": history}, indent=2),
+            encoding="utf-8",
+        )
+        if modal_ckpt_vol and modal_sync_every_epochs > 0 and (ep % modal_sync_every_epochs == 0 or ep == epochs):
+            _sync_dir_to_modal(out_root, modal_ckpt_vol, "/driving_policy_v2")
 
     summary = {"best_val_loss": best_val, "ckpt": str(ckpt_path), "uve_ckpt": str(uve_path), "history": history}
     (out_root / "vla_v2_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if modal_ckpt_vol:
+        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/driving_policy_v2")
     return summary
 
 
@@ -245,6 +328,9 @@ def main() -> None:
     parser.add_argument("--config", default="configs/train_policy_v2_vla.yaml")
     parser.add_argument("--dataset-dir", default="")
     parser.add_argument("--out-dir", default="")
+    parser.add_argument("--modal-ckpt-vol", default="")
+    parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--stub-vlm", action="store_true")
     args = parser.parse_args()
     res = train_vla_v2(
@@ -252,6 +338,9 @@ def main() -> None:
         dataset_dir=args.dataset_dir or None,
         out_dir=args.out_dir or None,
         stub_vlm=args.stub_vlm,
+        modal_ckpt_vol=args.modal_ckpt_vol,
+        modal_sync_every_epochs=args.modal_sync_every_epochs,
+        resume=args.resume,
     )
     print("VLA V2 TRAIN DONE:", {k: v for k, v in res.items() if k != "history"}, flush=True)
 
