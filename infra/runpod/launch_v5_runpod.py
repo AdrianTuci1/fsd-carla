@@ -235,13 +235,14 @@ def build_remote_command(
     elif mode == "train_reality":
         install = (
             "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg && "
+            "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm diffusers transformers accelerate peft safetensors wandb scipy{modal_pkg} && "
-            "python3 -c \"import torch, diffusers, transformers; assert torch.cuda.is_available(), torch.__version__\""
+            "python3 -c \"import torch, diffusers, transformers; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
         )
         pre_sync = (
-            f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
+            f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
             f"(modal volume get {modal_ckpt_vol} /reality_view_v2 /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
@@ -263,13 +264,14 @@ def build_remote_command(
         log_file = "/workspace/train_reality_v2.log"
     elif mode == "train_policy":
         install = (
+            "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
             "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
-            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
             f"einops timm transformers accelerate peft bitsandbytes safetensors wandb scipy{modal_pkg} && "
-            "python3 -c \"import torch, transformers; assert torch.cuda.is_available(), torch.__version__\""
+            "python3 -c \"import torch, transformers; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
         )
         pre_sync = (
-            f"modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force && "
+            f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
             f"(modal volume get {modal_ckpt_vol} /driving_policy_v2 /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
