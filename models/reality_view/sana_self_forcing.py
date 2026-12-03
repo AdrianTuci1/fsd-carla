@@ -482,7 +482,13 @@ class SanaSelfForcingRealityView(nn.Module):
         """Stage 2 Self-Forcing rollout training: chunks condition on own predicted latents & KV-cache."""
         total_f = gt_seq_frames_01.shape[2]
         eff_chunks = min(num_chunks, max(1, total_f // chunk_frames))
-        z_gt_all = self.dcae.encode(gt_seq_frames_01[:, :, : eff_chunks * chunk_frames]).to(seq_uve_tokens.dtype)
+        high_vram = (
+            gt_seq_frames_01.is_cuda
+            and (torch.cuda.get_device_properties(gt_seq_frames_01.device).total_memory / (1024.0 ** 3)) >= 70.0
+        )
+        dcae_mb = 6 if high_vram else 2
+        use_ckpt = self.training and torch.is_grad_enabled() and not high_vram
+        z_gt_all = self.dcae.encode(gt_seq_frames_01[:, :, : eff_chunks * chunk_frames], micro_batch=dcae_mb).to(seq_uve_tokens.dtype)
 
         prev_lat: torch.Tensor | None = None
         kv_cache: list[tuple[torch.Tensor, torch.Tensor]] | None = None
@@ -508,7 +514,7 @@ class SanaSelfForcingRealityView(nn.Module):
             dt = (1.0 - t_start) / max(1, num_steps)
             for st in range(max(1, num_steps)):
                 t_val = torch.full((b,), t_start + st * dt, device=z.device, dtype=z.dtype)
-                if self.training and torch.is_grad_enabled():
+                if use_ckpt:
                     step_cache_box: list = []
 
                     def _step_fn(
@@ -538,7 +544,7 @@ class SanaSelfForcingRealityView(nn.Module):
 
             lat_losses.append(F.smooth_l1_loss(z, z_tgt))
             if ck == eff_chunks - 1:
-                pred_rgb = self.dcae.decode(z)
+                pred_rgb = self.dcae.decode(z, micro_batch=dcae_mb)
                 pixel_losses.append(F.l1_loss(pred_rgb, gt_seq_frames_01[:, :, s0:s1].to(pred_rgb.dtype)))
             prev_lat = z[:, :, -1:, :, :].detach()
 

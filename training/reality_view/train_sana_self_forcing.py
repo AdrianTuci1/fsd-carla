@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -288,6 +289,16 @@ def train_sana_self_forcing(
     best_loss = float("inf")
     resumed_stage_idx = 0
     resumed_ep = 0
+    resumed_step = 0
+    resumed_opt_state = None
+    stop_state = {"requested": False}
+
+    def _on_stop_sig(signum, _frame):
+        print(f"[SANA-SF] Signal {signum} received — saving checkpoint & syncing to Modal after current step...", flush=True)
+        stop_state["requested"] = True
+
+    signal.signal(signal.SIGTERM, _on_stop_sig)
+    signal.signal(signal.SIGINT, _on_stop_sig)
 
     if resume and last_path.is_file():
         ckpt = torch.load(last_path, map_location=device, weights_only=False)
@@ -295,8 +306,13 @@ def train_sana_self_forcing(
         best_loss = float(ckpt.get("best_loss", float("inf")))
         resumed_stage_idx = int(ckpt.get("stage_idx", 0))
         resumed_ep = int(ckpt.get("epoch", 0))
+        resumed_step = int(ckpt.get("step", 0))
+        resumed_opt_state = ckpt.get("opt")
         history = list(ckpt.get("history", []))
-        print(f"[SANA-SF] Resumed from {last_path}: stage_idx={resumed_stage_idx} ep={resumed_ep} best_loss={best_loss:.4f}", flush=True)
+        print(
+            f"[SANA-SF] Resumed from {last_path}: stage_idx={resumed_stage_idx} ep={resumed_ep} step={resumed_step} best_loss={best_loss:.4f}",
+            flush=True,
+        )
 
     wb_proj = t_cfg.get("wandb_project")
     if wb_proj and not stub:
@@ -321,7 +337,15 @@ def train_sana_self_forcing(
             gc.collect()
             torch.cuda.empty_cache()
         opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr_val, weight_decay=float(t_cfg.get("weight_decay", 1e-2)))
-        start_ep = (resumed_ep + 1) if (resume and stage_idx == resumed_stage_idx) else 1
+        if resume and stage_idx == resumed_stage_idx and resumed_step > 0 and resumed_opt_state is not None:
+            try:
+                opt.load_state_dict(resumed_opt_state)
+            except Exception:
+                pass
+            resumed_opt_state = None
+            start_ep = max(1, resumed_ep)
+        else:
+            start_ep = (resumed_ep + 1) if (resume and stage_idx == resumed_stage_idx) else 1
         for ep in range(start_ep, epochs + 1):
             t0 = time.perf_counter()
             model.train()
@@ -329,8 +353,15 @@ def train_sana_self_forcing(
             win_l = 0.0
             win_n = 0
             steps = 0
+            skip_steps = resumed_step if (resume and stage_idx == resumed_stage_idx and ep == start_ep and resumed_step > 0) else 0
+            if skip_steps > 0:
+                resumed_step = 0
+                print(f"[SANA-SF {stage_name} Ep {ep}/{epochs}] Fast-forwarding {skip_steps} completed steps...", flush=True)
             step_t0 = time.perf_counter()
-            for batch in train_loader:
+            for batch_i, batch in enumerate(train_loader):
+                if batch_i < skip_steps:
+                    steps += 1
+                    continue
                 rgb_seq = batch["rgb_seq"].to(device, non_blocking=True)
                 drone_f = batch["drone_frames"].to(device, non_blocking=True)
                 kins = batch["kinematics"].to(device, non_blocking=True)
@@ -370,6 +401,27 @@ def train_sana_self_forcing(
                     win_l = 0.0
                     win_n = 0
                     step_t0 = time.perf_counter()
+
+                if (steps % 200 == 0) or stop_state["requested"] or Path("/workspace/STOP_AND_SYNC").exists():
+                    torch.save(
+                        {
+                            "model": model.state_dict(),
+                            "opt": opt.state_dict(),
+                            "config": {**m_cfg, "stub": stub},
+                            "best_loss": best_loss,
+                            "stage_idx": stage_idx,
+                            "epoch": ep,
+                            "step": steps,
+                            "history": history,
+                        },
+                        last_path,
+                    )
+                    (out_root / "sana_sf_metrics.json").write_text(json.dumps({"best_loss": best_loss, "history": history}, indent=2), encoding="utf-8")
+                    if modal_ckpt_vol:
+                        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
+                    if stop_state["requested"] or Path("/workspace/STOP_AND_SYNC").exists():
+                        print(f"[SANA-SF] Graceful stop complete at {stage_name} ep={ep} step={steps}.", flush=True)
+                        return {"best_loss": best_loss, "ckpt": str(ckpt_path), "history": history}
 
             model.eval()
             val_l = 0.0
