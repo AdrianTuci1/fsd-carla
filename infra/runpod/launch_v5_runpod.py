@@ -249,7 +249,7 @@ def build_remote_command(
             else ""
         )
         modal_args = (
-            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 2 --resume"
+            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 1 --resume"
             if modal_sync
             else ""
         )
@@ -279,7 +279,7 @@ def build_remote_command(
             else ""
         )
         modal_args = (
-            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 2 --resume"
+            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 1 --resume"
             if modal_sync
             else ""
         )
