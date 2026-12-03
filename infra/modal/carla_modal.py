@@ -611,7 +611,7 @@ def run_v4_eval_and_reel() -> dict:
     memory=32768,
     volumes={"/data": data_vol, "/checkpoints": ckpt_vol},
     timeout=60 * 120,
-    retries=0,
+    retries=1,
 )
 def collect_v5_chunk(
     ep_start: int,
@@ -661,5 +661,6 @@ def collect_v5_parallel(
         for i in range(num_workers)
         if i * step < total_episodes
     ]
-    return list(collect_v5_chunk.starmap(ranges))
+    results = list(collect_v5_chunk.starmap(ranges, return_exceptions=True))
+    return [r if isinstance(r, dict) else {"error": repr(r)} for r in results]
 

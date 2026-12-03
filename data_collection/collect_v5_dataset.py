@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -243,9 +244,23 @@ def collect_v5_unified_dataset(
                 if srv is not None:
                     srv.__exit__(None, None, None)
                 subprocess.run(["pkill", "-9", "-f", "CarlaUnreal-Linux-Shipping"], check=False)
-                srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=300.0)
-                srv.__enter__()
-                env = _connect_env(town)
+                time.sleep(3.0)
+                reconnected = False
+                for _rc_try in range(3):
+                    try:
+                        srv = CarlaServerProcess(port=port, quality_level=None, startup_timeout_s=300.0)
+                        srv.__enter__()
+                        env = _connect_env(town)
+                        reconnected = True
+                        break
+                    except Exception as rc_exc:
+                        print(f"[V5 Collect][WARN] Reconnect attempt {_rc_try + 1}/3 failed: {rc_exc}", flush=True)
+                        if srv is not None:
+                            srv.__exit__(None, None, None)
+                        subprocess.run(["pkill", "-9", "-f", "CarlaUnreal-Linux-Shipping"], check=False)
+                        time.sleep(4.0)
+                if not reconnected:
+                    raise RuntimeError(f"Failed to reconnect CARLA after 3 attempts on ep={ep} town={town}")
                 continue
             w_name, w_param = weathers[ep % len(weathers)]
             env.world.set_weather(w_param)
