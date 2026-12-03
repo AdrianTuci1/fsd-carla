@@ -82,14 +82,16 @@ class System2ReasoningVLM(nn.Module):
             self.hazard_reason_head = nn.Linear(d_vlm, 4)
         else:
             from peft import LoraConfig, get_peft_model
-            from transformers import AutoModelForCausalLM, AutoTokenizer
+            from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedModel
 
             self.tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-            base = AutoModelForCausalLM.from_pretrained(
-                model_id,
-                torch_dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
-                trust_remote_code=True,
-            )
+            load_kw = {
+                "torch_dtype": torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+                "trust_remote_code": True,
+            }
+            if hasattr(PreTrainedModel, "set_use_kernels"):
+                load_kw["use_kernels"] = False
+            base = AutoModelForCausalLM.from_pretrained(model_id, **load_kw)
             if hasattr(base, "use_kernels"):
                 base.use_kernels = False
             d_vlm = int(getattr(base.config, "hidden_size", getattr(getattr(base.config, "text_config", None), "hidden_size", 2048)))
