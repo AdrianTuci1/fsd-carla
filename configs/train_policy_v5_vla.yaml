@@ -1,30 +1,31 @@
 # Driving Policy V5 (FSD v15 Dual-System VLA + Native Scene Grounding on Shared UVE) RunPod Config
+# Production-ready autonomous driving config (no generative Reality View).
 seed: 42
-dataset_dir: /workspace/datasets/ue58_v5_dataset
-out_dir: /workspace/checkpoints/driving_policy_v5
+dataset_dir: /workspace/datasets/ue58_v5_dataset       # 200-shard UE5.8 6-cam + BEV + TL/Sign dataset
+out_dir: /workspace/checkpoints/driving_policy_v5      # Saves policy_vla_v5_best.pt, last.pt, shared_uve_best.pt
 
 model:
-  backbone_name: convnext_tiny
-  pretrained_backbone: true
-  uve_dim: 256
-  vlm_model_id: Qwen/Qwen2.5-3B-Instruct
-  expert_preset: prod_40m
-  num_intent_tokens: 16
-  num_waypoints: 16
-  lora_r: 32
-  lora_alpha: 64
-  pool_hw: [4, 6]
-  enable_scene_grounding: true
+  backbone_name: convnext_tiny                         # Shared UVE vision encoder (6 cameras)
+  pretrained_backbone: true                            # ImageNet-22k pretrained weights
+  uve_dim: 256                                         # Unified visual token dimension
+  vlm_model_id: Qwen/Qwen2.5-3B-Instruct               # System 2 reasoning VLM (LoRA fine-tuned)
+  expert_preset: prod_40m                              # System 1 Flow-Matching Action Expert (~40M params)
+  num_intent_tokens: 16                                # High-level intent tokens passed S2 -> S1
+  num_waypoints: 16                                    # 16 ego-frame future waypoints (~3.2s horizon)
+  lora_r: 32                                           # LoRA rank for System 2 VLM
+  lora_alpha: 64                                       # LoRA scaling factor
+  pool_hw: [4, 6]                                      # Per-camera token grid (6 * 24 = 144 UVE tokens)
+  enable_scene_grounding: true                         # 8-ch BEV (incl. solid/dashed lanes) + TL + Signs + 2D heatmaps
 
 training:
-  epochs: 8
-  batch_size: 16
-  grad_accum_steps: 2
-  lr: 2.0e-4
-  backbone_lr_scale: 0.2
+  epochs: 8                                            # Full cosine schedule over 200 shards
+  batch_size: 16                                       # Fits comfortably in 48GB VRAM (A40/L40S/A100) with BF16
+  grad_accum_steps: 2                                  # Effective batch size = 32
+  lr: 2.0e-4                                           # Peak LR for System 1, System 2 LoRA & Scene Grounding
+  backbone_lr_scale: 0.2                               # Lower LR (4e-5) for pretrained ConvNeXt backbone
   weight_decay: 1.0e-2
   num_workers: 6
-  frame_stride: 2
-  precision: bf16
+  frame_stride: 2                                      # Sample every 2nd frame (~24k training samples)
+  precision: bf16                                      # Native BF16 mixed precision
   grad_clip_norm: 1.0
-  wandb_project: fsd-carla
+  wandb_project: fsd-carla                             # Auto-disabled if WANDB_API_KEY is unset

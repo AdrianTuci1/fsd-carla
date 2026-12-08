@@ -470,6 +470,9 @@ class AutonomousDrivingEngine:
             stop_prob = safe.stop_prob
             reason = safe.reason
             min_haz = safe.min_hazard_dist_m
+            lane_nudge = self.safety_shield.compute_lane_steer_correction(bev_probs)
+            if lane_nudge != 0.0:
+                steer = float(np.clip(steer + lane_nudge, -1.0, 1.0))
             if reason != "CLEAR":
                 brake = max(brake, 0.75 if stop_prob >= 0.7 else 0.4)
                 throttle = 0.0 if brake > 0.2 else throttle

@@ -192,7 +192,8 @@ class SafetyShield:
         reason = "CLEAR"
         min_dist = -1.0
 
-        # 1. Traffic light check (index 3 == RED)
+        # 1. Traffic light check (index 2 == YELLOW, index 3 == RED)
+        p_yellow = float(tl_probs[2]) if len(tl_probs) > 2 else 0.0
         p_red = float(tl_probs[3]) if len(tl_probs) > 3 else 0.0
         eff_tl_dist = tl_dist_m if tl_dist_m > 0.0 else 15.0
         if p_red >= self.red_light_prob_thresh and eff_tl_dist <= self.red_light_max_dist_m:
@@ -206,11 +207,18 @@ class SafetyShield:
             safe_speed = min(safe_speed, v_limit)
             reason = "RED_LIGHT"
             min_dist = eff_tl_dist
+        elif p_yellow >= 0.60 and 8.0 <= eff_tl_dist <= 22.0:
+            stop_margin = max(0.0, eff_tl_dist - 4.5)
+            v_limit = math.sqrt(2.0 * self.max_decel_mps2 * stop_margin)
+            safe_speed = min(safe_speed, v_limit)
+            reason = "RED_LIGHT"
+            min_dist = eff_tl_dist
 
-        # 2. Traffic sign check (1=STOP, 2=CONSTRUCTION)
+        # 2. Traffic sign check (1=STOP, 2=CONSTRUCTION, 3=SPEED_LIMIT, 4=YIELD)
         if sign_probs is not None and len(sign_probs) >= 3:
             p_stop_sign = float(sign_probs[1])
             p_work_sign = float(sign_probs[2])
+            p_yield_sign = float(sign_probs[4]) if len(sign_probs) > 4 else 0.0
             eff_sign_dist = sign_dist_m if sign_dist_m > 0.0 else 10.0
             if p_stop_sign >= self.stop_sign_prob_thresh and eff_sign_dist <= self.stop_sign_max_dist_m:
                 stop_margin = max(0.0, eff_sign_dist - 3.0)
@@ -227,6 +235,12 @@ class SafetyShield:
                     safe_speed = 7.0
                 if reason == "CLEAR":
                     reason = "WORK_ZONE"
+                    min_dist = eff_sign_dist
+            elif p_yield_sign >= 0.55 and eff_sign_dist <= 18.0:
+                if safe_speed > 6.0:
+                    safe_speed = 6.0
+                if reason == "CLEAR":
+                    reason = "STOP_SIGN"
                     min_dist = eff_sign_dist
 
         # 3. BEV Pedestrian / Vehicle / Obstacle / Construction corridor check
@@ -256,3 +270,37 @@ class SafetyShield:
             reason=reason,
             min_hazard_dist_m=float(min_dist),
         )
+
+    @staticmethod
+    def compute_lane_steer_correction(
+        bev_semantic_probs: np.ndarray,
+        solid_thresh: float = 0.50,
+        max_steer_nudge: float = 0.20,
+    ) -> float:
+        """Compute gentle steering correction away from solid lane boundaries (oncoming lane / road edge).
+
+        In ISO ego frame (+X forward, +Y left), CARLA steering is +right / -left.
+        If solid_lane (channel 6) appears immediately on the left (+Y in [0.6m, 1.8m]), nudge right (+steer)
+        to prevent drifting into oncoming traffic.
+        """
+        if bev_semantic_probs is None or bev_semantic_probs.shape[0] <= 6:
+            return 0.0
+        from data_pipeline.bev_targets import ego_xy_to_bev_px
+
+        solid = bev_semantic_probs[6]
+        g = solid.shape[0]
+        left_hits = 0
+        right_hits = 0
+        for x_m in (3.0, 5.0, 7.0, 9.0):
+            for y_m in (0.7, 1.1, 1.5):
+                col_l, row_l = ego_xy_to_bev_px(x_m, y_m, grid_size=g, x_range=BEV_X_RANGE, y_range=BEV_Y_RANGE)
+                if solid[int(np.clip(round(row_l), 0, g - 1)), int(np.clip(round(col_l), 0, g - 1))] >= solid_thresh:
+                    left_hits += 1
+                col_r, row_r = ego_xy_to_bev_px(x_m, -y_m, grid_size=g, x_range=BEV_X_RANGE, y_range=BEV_Y_RANGE)
+                if solid[int(np.clip(round(row_r), 0, g - 1)), int(np.clip(round(col_r), 0, g - 1))] >= solid_thresh:
+                    right_hits += 1
+        if left_hits >= 3 and left_hits > right_hits:
+            return float(min(max_steer_nudge, 0.04 * (left_hits - right_hits)))
+        if right_hits >= 3 and right_hits > left_hits:
+            return float(-min(max_steer_nudge, 0.04 * (right_hits - left_hits)))
+        return 0.0

@@ -43,7 +43,7 @@ MODE_DEFAULTS = {
         "container_disk_gb": 40,
     },
     "train_policy": {
-        "gpu": "NVIDIA A100-SXM4-80GB",
+        "gpu": "NVIDIA A40",
         "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
         "pod_name": "fsd-carla-v5-policy",
         "min_vcpu": 8,
@@ -166,7 +166,10 @@ def build_remote_command(
     repo_sync = (
         "mkdir -p /workspace/datasets/ue58_v5_dataset /workspace/checkpoints && "
         "if [ ! -d /root/fsd-carla/.git ]; then git clone https://github.com/AdrianTuci1/fsd-carla.git /root/fsd-carla; "
-        "else git -C /root/fsd-carla pull --ff-only; fi && cd /root/fsd-carla"
+        "else git -C /root/fsd-carla pull --ff-only; fi && cd /root/fsd-carla && "
+        "if [ -s /tmp/v5_local.patch ]; then "
+        "(git apply --reverse --check /tmp/v5_local.patch >/dev/null 2>&1 || (git apply /tmp/v5_local.patch && echo '[V5] Applied local production patch')); "
+        "fi"
     )
     clean_ds_path = "/" + modal_dataset_path.strip("/")
     modal_pkg = " modal" if modal_sync else ""
@@ -393,6 +396,17 @@ def main() -> None:
 
     print(f"SSH READY: root@{ip} -p {port}", flush=True)
     modal_cfg = Path.home() / ".modal.toml"
+    local_patch = Path("/tmp/v5_local_upload.patch")
+    patch_proc = subprocess.run(
+        ["git", "-C", _REPO_ROOT, "diff", "origin/main"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    has_patch = patch_proc.returncode == 0 and bool(patch_proc.stdout.strip())
+    if has_patch:
+        local_patch.write_text(patch_proc.stdout, encoding="utf-8")
+
     last_err: Exception | None = None
     for attempt in range(1, 7):
         try:
@@ -412,6 +426,21 @@ def main() -> None:
                     check=True,
                 )
                 _run_ssh(ip, port, "chmod 600 /root/.modal.toml", check=True)
+            if has_patch:
+                subprocess.run(
+                    [
+                        "scp",
+                        "-o",
+                        "StrictHostKeyChecking=no",
+                        "-o",
+                        "ConnectTimeout=15",
+                        "-P",
+                        str(port),
+                        str(local_patch),
+                        f"root@{ip}:/tmp/v5_local.patch",
+                    ],
+                    check=True,
+                )
             _run_ssh(ip, port, remote_cmd, check=True)
             last_err = None
             break
@@ -424,8 +453,8 @@ def main() -> None:
 
     log_map = {
         "collect": "/workspace/collect_v5.log",
-        "train_reality": "/workspace/train_reality_v2.log",
-        "train_policy": "/workspace/train_policy_v2.log",
+        "train_reality": "/workspace/train_reality_v5.log",
+        "train_policy": "/workspace/train_policy_v5.log",
     }
     print(f"JOB STARTED ON {pod_id} ({pod['name']}).")
     print(f"Monitor live logs:\n  ssh -o StrictHostKeyChecking=no root@{ip} -p {port} 'tail -n 60 -f {log_map[args.mode]}'")

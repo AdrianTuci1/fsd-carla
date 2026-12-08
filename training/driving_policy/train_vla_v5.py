@@ -303,11 +303,17 @@ def train_vla_v5(
         model.eval()
         v_loss = 0.0
         v_steps = 0
+        tl_ok = tl_tot = red_ok = red_tot = sign_ok = sign_tot = 0
+        solid_inter = solid_union = veh_inter = veh_union = 0.0
         with torch.no_grad():
             for batch in val_loader:
+                rgb_v = batch["rgb_6cam"].to(device, non_blocking=True)
+                bev_v = batch["gt_bev_sem"].to(device, non_blocking=True)
+                tl_v = batch["gt_tl_state"].to(device, non_blocking=True)
+                sg_v = batch["gt_sign_state"].to(device, non_blocking=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     _, v_stats = model.compute_loss(
-                        rgb_6cam=batch["rgb_6cam"].to(device, non_blocking=True),
+                        rgb_6cam=rgb_v,
                         gt_waypoints=batch["gt_wps"].to(device, non_blocking=True),
                         gt_controls=batch["gt_controls"].to(device, non_blocking=True),
                         gt_speed=batch["gt_speed"].to(device, non_blocking=True),
@@ -317,14 +323,35 @@ def train_vla_v5(
                         cam_rays=rays,
                         nav_command_ids=batch["nav_id"].to(device, non_blocking=True),
                         gt_risk=batch["gt_risk"].to(device, non_blocking=True),
-                        gt_bev_sem=batch["gt_bev_sem"].to(device, non_blocking=True),
-                        gt_tl_state=batch["gt_tl_state"].to(device, non_blocking=True),
+                        gt_bev_sem=bev_v,
+                        gt_tl_state=tl_v,
                         gt_tl_dist=batch["gt_tl_dist"].to(device, non_blocking=True),
-                        gt_sign_state=batch["gt_sign_state"].to(device, non_blocking=True),
+                        gt_sign_state=sg_v,
                         gt_sign_dist=batch["gt_sign_dist"].to(device, non_blocking=True),
                         gt_tl_hm=batch["gt_tl_hm"].to(device, non_blocking=True),
                         gt_ped_hm=batch["gt_ped_hm"].to(device, non_blocking=True),
                     )
+                    if model.grounding is not None:
+                        u_tok, u_feats = model.extract_uve_tokens(rgb_v, cam_rays=rays, return_feats=True)
+                        gp = model.grounding(u_tok, u_feats[:, 0])
+                        tl_pred = gp["tl_logits"].argmax(dim=-1)
+                        tl_ok += int((tl_pred == tl_v).sum().item())
+                        tl_tot += int(tl_v.numel())
+                        red_m = tl_v == 3
+                        red_ok += int(((tl_pred == 3) & red_m).sum().item())
+                        red_tot += int(red_m.sum().item())
+                        sg_pred = gp["sign_logits"].argmax(dim=-1)
+                        sign_ok += int((sg_pred == sg_v).sum().item())
+                        sign_tot += int(sg_v.numel())
+                        bev_p = torch.sigmoid(gp["bev_sem_logits"].float()) > 0.5
+                        bev_gt = bev_v.float()
+                        if bev_gt.shape[-2:] != bev_p.shape[-2:]:
+                            bev_gt = torch.nn.functional.interpolate(bev_gt, size=bev_p.shape[-2:], mode="bilinear", align_corners=False)
+                        bev_gt_b = bev_gt > 0.5
+                        solid_inter += float((bev_p[:, 6] & bev_gt_b[:, 6]).sum().item())
+                        solid_union += float((bev_p[:, 6] | bev_gt_b[:, 6]).sum().item())
+                        veh_inter += float((bev_p[:, 0] & bev_gt_b[:, 0]).sum().item())
+                        veh_union += float((bev_p[:, 0] | bev_gt_b[:, 0]).sum().item())
                 v_loss += v_stats["total"]
                 v_steps += 1
 
@@ -332,6 +359,11 @@ def train_vla_v5(
             "epoch": ep,
             "train_loss": round(tr_loss / max(1, steps), 4),
             "val_loss": round(v_loss / max(1, v_steps), 4),
+            "val_tl_acc": round(tl_ok / max(1, tl_tot), 4),
+            "val_red_rec": round(red_ok / max(1, red_tot), 4) if red_tot > 0 else -1.0,
+            "val_sign_acc": round(sign_ok / max(1, sign_tot), 4),
+            "val_solid_iou": round(solid_inter / max(1.0, solid_union), 4),
+            "val_veh_iou": round(veh_inter / max(1.0, veh_union), 4),
             "sec": round(time.perf_counter() - t0, 1),
         }
         history.append(row)

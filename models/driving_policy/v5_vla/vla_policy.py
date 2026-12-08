@@ -161,7 +161,7 @@ class DualSystemVLAPolicy(nn.Module):
                 gt_ped_hm=gt_ped_hm,
             )
 
-        total = s1_loss + 0.25 * risk_loss + 0.15 * cap_loss + 0.50 * g_loss
+        total = s1_loss + 0.25 * risk_loss + 0.15 * cap_loss + 0.75 * g_loss
         return total, {
             "total": float(total.item()),
             "risk": float(risk_loss.item()),

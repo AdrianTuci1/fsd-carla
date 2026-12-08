@@ -7,24 +7,32 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 TL_LABELS = ("NONE", "GREEN", "YELLOW", "RED")
-SIGN_LABELS = ("NONE", "STOP", "YIELD", "SPEED_LIMIT", "WORK_ZONE")
+# Must match models.common.geometry.SIGN_LABELS & data_collection.collect_v5_dataset
+SIGN_LABELS = ("NONE", "STOP", "CONSTRUCTION", "SPEED_LIMIT", "YIELD")
+# Must match data_pipeline.bev_targets.rasterize_bev_targets (8 channels)
 BEV_CHANNEL_NAMES = (
-    "drivable_road",
-    "solid_lane",
-    "dashed_lane",
+    "vehicle",
+    "pedestrian",
+    "obstacle",
+    "drivable",
+    "construction",
+    "lane_dashed",
+    "lane_solid",
     "crosswalk",
-    "vehicles",
-    "pedestrians",
-    "work_zone",
-    "ego_route",
 )
+
+# Class weights to counter heavy NONE dominance in urban driving datasets
+_TL_CLASS_WEIGHTS = (0.35, 1.50, 2.50, 3.50)          # NONE, GREEN, YELLOW, RED
+_SIGN_CLASS_WEIGHTS = (0.35, 3.50, 2.50, 1.80, 2.50)  # NONE, STOP, CONSTRUCTION, SPEED_LIMIT, YIELD
+# Per-channel BEV weights prioritizing thin lane markings (solid=oncoming separator) & vulnerable road users
+_BEV_CHANNEL_WEIGHTS = (1.50, 2.50, 1.50, 0.80, 2.00, 2.20, 3.00, 2.00)
 
 
 class V5SceneGroundingHead(nn.Module):
     """Native V5 explainable perception directly on Shared UVE (no separate V4 backbone).
 
     Supervises V5's Shared UVE to explicitly encode:
-      - 8-channel 128x128 semantic BEV (road, solid/dashed lanes, crosswalks, vehicles, pedestrians, work-zone, route)
+      - 8-channel 128x128 semantic BEV (vehicle, pedestrian, obstacle, drivable, construction, lane_dashed, lane_solid, crosswalk)
       - Traffic light state (4-class) + distance (m) + front-camera 2D TL heatmap (36x64)
       - Traffic sign state (5-class) + distance (m)
       - Front-camera 2D pedestrian localization heatmap (36x64)
@@ -92,6 +100,10 @@ class V5SceneGroundingHead(nn.Module):
             nn.Conv2d(64, 2, kernel_size=1),
         )
 
+        self.register_buffer("tl_class_weights", torch.tensor(_TL_CLASS_WEIGHTS, dtype=torch.float32), persistent=False)
+        self.register_buffer("sign_class_weights", torch.tensor(_SIGN_CLASS_WEIGHTS, dtype=torch.float32), persistent=False)
+        self.register_buffer("bev_ch_weights", torch.tensor(_BEV_CHANNEL_WEIGHTS[:bev_channels], dtype=torch.float32), persistent=False)
+
     def forward(
         self,
         uve_tokens: torch.Tensor,
@@ -144,7 +156,7 @@ class V5SceneGroundingHead(nn.Module):
         gt_tl_hm: torch.Tensor | None = None,
         gt_ped_hm: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Joint semantic BEV (BCE + Dice) + TL/Sign + 2D heatmap grounding loss."""
+        """Joint class-balanced semantic BEV (BCE + Dice) + TL/Sign + 2D heatmap grounding loss."""
         device = preds["bev_sem_logits"].device
         dtype = preds["bev_sem_logits"].dtype
         total = torch.zeros((), device=device, dtype=dtype)
@@ -154,47 +166,65 @@ class V5SceneGroundingHead(nn.Module):
             tgt = gt_bev_sem.to(device=device, dtype=dtype)
             if tgt.shape[-2:] != preds["bev_sem_logits"].shape[-2:]:
                 tgt = F.interpolate(tgt, size=preds["bev_sem_logits"].shape[-2:], mode="bilinear", align_corners=False)
-            bce = F.binary_cross_entropy_with_logits(preds["bev_sem_logits"], tgt)
-            probs = torch.sigmoid(preds["bev_sem_logits"])
-            inter = (probs * tgt).sum(dim=(0, 2, 3))
-            denom = probs.sum(dim=(0, 2, 3)) + tgt.sum(dim=(0, 2, 3)) + 1.0
+            ch_w = self.bev_ch_weights.to(device=device, dtype=torch.float32)
+            ch_w_norm = ch_w / ch_w.mean().clamp_min(1e-6)
+            bce_per_ch = F.binary_cross_entropy_with_logits(
+                preds["bev_sem_logits"].float(), tgt.float(), reduction="none"
+            ).mean(dim=(0, 2, 3))
+            bce = (bce_per_ch * ch_w_norm).mean()
+            probs = torch.sigmoid(preds["bev_sem_logits"].float())
+            inter = (probs * tgt.float()).sum(dim=(0, 2, 3))
+            denom = probs.sum(dim=(0, 2, 3)) + tgt.float().sum(dim=(0, 2, 3)) + 1.0
             dice = 1.0 - (2.0 * inter + 1.0) / denom
-            bev_l = bce + 0.5 * dice.mean()
-            total = total + 1.0 * bev_l
+            bev_l = (bce + 0.65 * (dice * ch_w_norm).mean()).to(dtype)
+            total = total + 1.2 * bev_l
             stats["ground_bev"] = float(bev_l.item())
 
         if gt_tl_state is not None:
-            tl_ce = F.cross_entropy(preds["tl_logits"].float(), gt_tl_state.long().clamp(0, len(TL_LABELS) - 1))
-            total = total + 0.5 * tl_ce.to(dtype)
+            tl_w = self.tl_class_weights.to(device=device, dtype=torch.float32)
+            tl_ce = F.cross_entropy(
+                preds["tl_logits"].float(),
+                gt_tl_state.long().clamp(0, len(TL_LABELS) - 1),
+                weight=tl_w,
+            )
+            total = total + 0.70 * tl_ce.to(dtype)
             stats["ground_tl"] = float(tl_ce.item())
             if gt_tl_dist is not None:
                 mask = (gt_tl_state > 0) & (gt_tl_dist > 0.0) & (gt_tl_dist < 80.0)
                 if mask.any():
                     dl = F.smooth_l1_loss(preds["tl_dist"].view(-1)[mask], gt_tl_dist.to(dtype).view(-1)[mask])
-                    total = total + 0.1 * dl
+                    total = total + 0.12 * dl
                     stats["ground_tl_dist"] = float(dl.item())
 
         if gt_sign_state is not None:
-            sg_ce = F.cross_entropy(preds["sign_logits"].float(), gt_sign_state.long().clamp(0, len(SIGN_LABELS) - 1))
-            total = total + 0.35 * sg_ce.to(dtype)
+            sg_w = self.sign_class_weights.to(device=device, dtype=torch.float32)
+            sg_ce = F.cross_entropy(
+                preds["sign_logits"].float(),
+                gt_sign_state.long().clamp(0, len(SIGN_LABELS) - 1),
+                weight=sg_w,
+            )
+            total = total + 0.55 * sg_ce.to(dtype)
             stats["ground_sign"] = float(sg_ce.item())
             if gt_sign_dist is not None:
                 mask = (gt_sign_state > 0) & (gt_sign_dist > 0.0) & (gt_sign_dist < 80.0)
                 if mask.any():
                     dl = F.smooth_l1_loss(preds["sign_dist"].view(-1)[mask], gt_sign_dist.to(dtype).view(-1)[mask])
-                    total = total + 0.08 * dl
+                    total = total + 0.10 * dl
 
+        hm_pos_w = torch.tensor([8.0], device=device, dtype=torch.float32)
         for hm_key, gt_hm, stat_key in (
             ("tl_hm_logits", gt_tl_hm, "ground_tl_hm"),
             ("ped_hm_logits", gt_ped_hm, "ground_ped_hm"),
         ):
             if gt_hm is not None:
-                t_hm = gt_hm.to(device=device, dtype=dtype)
+                t_hm = gt_hm.to(device=device, dtype=torch.float32)
                 if t_hm.dim() == 3:
                     t_hm = t_hm.unsqueeze(1)
                 if t_hm.shape[-2:] != preds[hm_key].shape[-2:]:
                     t_hm = F.interpolate(t_hm, size=preds[hm_key].shape[-2:], mode="bilinear", align_corners=False)
-                hm_l = F.binary_cross_entropy_with_logits(preds[hm_key], t_hm)
+                hm_l = F.binary_cross_entropy_with_logits(
+                    preds[hm_key].float(), t_hm, pos_weight=hm_pos_w
+                ).to(dtype)
                 total = total + 0.25 * hm_l
                 stats[stat_key] = float(hm_l.item())
 
@@ -224,15 +254,19 @@ class V5SceneGroundingHead(nn.Module):
             d_str = f" at {sign_dist_m:.0f}m" if 0.5 < sign_dist_m < 80.0 else ""
             clauses.append(f"{sign_state} sign{d_str}")
         if bev_probs is not None and len(bev_probs) >= 7:
-            ped_max = float(bev_probs[5].max())
-            veh_max = float(bev_probs[4].max())
-            wz_max = float(bev_probs[6].max())
+            # Exact BEV channel layout: 0=vehicle, 1=pedestrian, 2=obstacle, 3=drivable, 4=construction, 5=lane_dashed, 6=lane_solid, 7=crosswalk
+            veh_max = float(bev_probs[0].max())
+            ped_max = float(bev_probs[1].max())
+            wz_max = float(bev_probs[4].max())
+            solid_max = float(bev_probs[6].max())
             if ped_max >= 0.45 or float(risk_probs[1]) >= 0.45:
                 clauses.append("pedestrian detected near corridor")
             if wz_max >= 0.45:
                 clauses.append("work zone obstacle ahead")
             if veh_max >= 0.50 or float(risk_probs[0]) >= 0.45:
                 clauses.append("lead vehicle tracked in lane")
+            if solid_max >= 0.50:
+                clauses.append("solid oncoming lane boundary tracked")
         action = (
             "braking to stop"
             if stop_prob >= 0.55 or target_speed_mps < 0.8
