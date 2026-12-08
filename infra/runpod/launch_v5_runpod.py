@@ -434,6 +434,17 @@ def main() -> None:
 
     print(f"SSH READY: root@{ip} -p {port}", flush=True)
     modal_cfg = Path.home() / ".modal.toml"
+    temp_modal_cfg: Path | None = None
+    if modal_sync and not modal_cfg.is_file():
+        tid, tsec = _load_modal_tokens()
+        if tid and tsec:
+            temp_modal_cfg = Path("/tmp/v5_modal_upload.toml")
+            temp_modal_cfg.write_text(
+                f'[default]\ntoken_id = "{tid}"\ntoken_secret = "{tsec}"\nactive = true\n',
+                encoding="utf-8",
+            )
+            temp_modal_cfg.chmod(0o600)
+            modal_cfg = temp_modal_cfg
     local_patch = Path("/tmp/v5_local_upload.patch")
     patch_proc = subprocess.run(
         ["git", "-C", _REPO_ROOT, "diff", "origin/main"],

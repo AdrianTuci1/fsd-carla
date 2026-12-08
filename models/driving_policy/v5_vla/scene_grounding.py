@@ -211,7 +211,7 @@ class V5SceneGroundingHead(nn.Module):
                     dl = F.smooth_l1_loss(preds["sign_dist"].view(-1)[mask], gt_sign_dist.to(dtype).view(-1)[mask])
                     total = total + 0.10 * dl
 
-        hm_pos_w = torch.tensor([8.0], device=device, dtype=torch.float32)
+        hm_pos_w = torch.tensor(8.0, device=device, dtype=torch.float32)
         for hm_key, gt_hm, stat_key in (
             ("tl_hm_logits", gt_tl_hm, "ground_tl_hm"),
             ("ped_hm_logits", gt_ped_hm, "ground_ped_hm"),
@@ -220,6 +220,8 @@ class V5SceneGroundingHead(nn.Module):
                 t_hm = gt_hm.to(device=device, dtype=torch.float32)
                 if t_hm.dim() == 3:
                     t_hm = t_hm.unsqueeze(1)
+                if t_hm.shape[1] != preds[hm_key].shape[1] and preds[hm_key].shape[1] == 1:
+                    t_hm = t_hm.amax(dim=1, keepdim=True)
                 if t_hm.shape[-2:] != preds[hm_key].shape[-2:]:
                     t_hm = F.interpolate(t_hm, size=preds[hm_key].shape[-2:], mode="bilinear", align_corners=False)
                 hm_l = F.binary_cross_entropy_with_logits(
