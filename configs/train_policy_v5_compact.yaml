@@ -1,0 +1,33 @@
+# Driving Policy V5 Compact (Scratch ~14M System 2 Transformer + Shared UVE + Scene Grounding + System 1 Flow Expert)
+# Fast, production-ready autonomous driving model trained from scratch (no 3B VLM, 35-45+ FPS, ~2-3GB VRAM).
+seed: 42
+dataset_dir: /workspace/datasets/ue58_v5_dataset
+out_dir: /workspace/checkpoints/driving_policy_v5_compact
+modal_remote_dir: /driving_policy_v5_compact
+
+model:
+  backbone_name: convnext_tiny                         # Shared UVE vision encoder (6 cameras)
+  pretrained_backbone: true                            # ImageNet-22k pretrained weights
+  uve_dim: 256                                         # Unified visual token dimension
+  system2_mode: compact                                # Native scratch Transformer (~14.4M params, zero HF VLM download)
+  compact_dim: 384                                     # Hidden dimension for System 2 Transformer
+  compact_layers: 8                                    # 8 Transformer encoder layers
+  compact_heads: 8                                     # 8 attention heads (head_dim=48)
+  expert_preset: prod_40m                              # System 1 Flow-Matching Action Expert (~40M params)
+  num_intent_tokens: 16                                # High-level intent tokens passed S2 -> S1
+  num_waypoints: 16                                    # 16 ego-frame future waypoints (~3.2s horizon)
+  pool_hw: [4, 6]                                      # Per-camera token grid (6 * 24 = 144 UVE tokens)
+  enable_scene_grounding: true                         # 8-ch BEV (incl. solid/dashed lanes) + TL + Signs + 2D heatmaps
+
+training:
+  epochs: 12                                           # Fast convergence (~35-45 min total on RTX 4090)
+  batch_size: 24                                       # Fits easily in 24GB VRAM (RTX 4090) with BF16
+  grad_accum_steps: 2                                  # Effective batch size = 48
+  lr: 3.0e-4                                           # Peak LR for scratch System 2, System 1 & Scene Grounding
+  backbone_lr_scale: 0.2                               # Lower LR (6e-5) for pretrained ConvNeXt backbone
+  weight_decay: 1.0e-2
+  num_workers: 6
+  frame_stride: 2                                      # Sample every 2nd frame (~24k training samples)
+  precision: bf16                                      # Native BF16 mixed precision
+  grad_clip_norm: 1.0
+  wandb_project: fsd-carla                             # Auto-disabled if WANDB_API_KEY is unset

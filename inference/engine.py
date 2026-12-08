@@ -196,6 +196,10 @@ class AutonomousDrivingEngine:
                 stub_vlm=use_tiny_stub,
                 pool_hw=tuple(vla_cfg.get("pool_hw", [4, 6])),  # type: ignore[arg-type]
                 enable_scene_grounding=bool(vla_cfg.get("enable_scene_grounding", True)),
+                system2_mode=str(vla_cfg.get("system2_mode", "vlm")),
+                compact_dim=int(vla_cfg.get("compact_dim", 384)),
+                compact_layers=int(vla_cfg.get("compact_layers", 8)),
+                compact_heads=int(vla_cfg.get("compact_heads", 8)),
             ).to(self.device).eval()
             vla_sd = vla_blob["model"] if isinstance(vla_blob, dict) and "model" in vla_blob else vla_blob
             self.vla_v2.load_state_dict(vla_sd, strict=False)

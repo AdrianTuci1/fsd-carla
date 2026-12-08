@@ -191,7 +191,15 @@ def train_vla_v5(
         stub_vlm=stub_vlm,
         pool_hw=tuple(m_cfg.get("pool_hw", [4, 6])),  # type: ignore[arg-type]
         enable_scene_grounding=bool(m_cfg.get("enable_scene_grounding", True)),
+        system2_mode=str(m_cfg.get("system2_mode", "vlm")),
+        compact_dim=int(m_cfg.get("compact_dim", 384)),
+        compact_layers=int(m_cfg.get("compact_layers", 8)),
+        compact_heads=int(m_cfg.get("compact_heads", 8)),
     ).to(device)
+    modal_remote_dir = str(cfg.get("modal_remote_dir", "/driving_policy_v5"))
+    n_tot = sum(p.numel() for p in model.parameters()) / 1e6
+    n_trn = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
+    print(f"[VLA V5] system2_mode={model.system2_mode} params_total={n_tot:.1f}M params_trainable={n_trn:.1f}M remote={modal_remote_dir}", flush=True)
 
     base_lr = float(t_cfg.get("lr", 2.0e-4))
     bb_params = list(model.uve.parameters())
@@ -393,12 +401,12 @@ def train_vla_v5(
             encoding="utf-8",
         )
         if modal_ckpt_vol and modal_sync_every_epochs > 0 and (ep % modal_sync_every_epochs == 0 or ep == epochs):
-            _sync_dir_to_modal(out_root, modal_ckpt_vol, "/driving_policy_v5")
+            _sync_dir_to_modal(out_root, modal_ckpt_vol, modal_remote_dir)
 
     summary = {"best_val_loss": best_val, "ckpt": str(ckpt_path), "uve_ckpt": str(uve_path), "history": history}
     (out_root / "vla_v5_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if modal_ckpt_vol:
-        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/driving_policy_v5")
+        _sync_dir_to_modal(out_root, modal_ckpt_vol, modal_remote_dir)
     return summary
 
 

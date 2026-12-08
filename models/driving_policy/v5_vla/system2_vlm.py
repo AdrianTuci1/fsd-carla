@@ -39,7 +39,13 @@ class _StubVLMBlock(nn.Module):
 
 
 class System2ReasoningVLM(nn.Module):
-    """Slow-tick (5-10 Hz) Vision-Language scene reasoner emitting intent latents, risk logits & CoT text."""
+    """Slow-tick (5-10 Hz) scene reasoner emitting intent latents, risk logits & optional CoT text.
+
+    Supports three modes via `system2_mode`:
+      - "vlm": Qwen2.5-3B-Instruct with LoRA (full VLM CoT generation)
+      - "compact": Native ~14M Transformer trained from scratch (30-45+ FPS, ~2-3GB VRAM)
+      - "stub": Lightweight 2-layer Transformer for fast CPU unit tests
+    """
 
     def __init__(
         self,
@@ -53,18 +59,33 @@ class System2ReasoningVLM(nn.Module):
         stub_dim: int = 192,
         stub_layers: int = 2,
         stub_heads: int = 4,
+        system2_mode: str = "vlm",
+        compact_dim: int = 384,
+        compact_layers: int = 8,
+        compact_heads: int = 8,
+        compact_dropout: float = 0.05,
     ) -> None:
         super().__init__()
         self.model_id = model_id
         self.uve_dim = int(uve_dim)
         self.d_out = int(d_out)
         self.num_intent_tokens = int(num_intent_tokens)
-        self.stub = bool(stub)
+        self.system2_mode = "stub" if stub else str(system2_mode).lower()
+        self.stub = self.system2_mode in ("stub", "compact")
         self.vlm_backbone = None
         self.tokenizer = None
 
         if self.stub:
-            d_vlm = int(stub_dim)
+            if self.system2_mode == "compact":
+                d_vlm = int(compact_dim)
+                n_layers = int(compact_layers)
+                n_heads = int(compact_heads)
+                drop = float(compact_dropout)
+            else:
+                d_vlm = int(stub_dim)
+                n_layers = int(stub_layers)
+                n_heads = int(stub_heads)
+                drop = 0.0
             self.vis_proj = nn.Sequential(
                 nn.LayerNorm(uve_dim),
                 nn.Linear(uve_dim, d_vlm),
@@ -73,7 +94,7 @@ class System2ReasoningVLM(nn.Module):
             )
             self.nav_emb = nn.Embedding(len(NAV_VOCAB), d_vlm)
             self.intent_queries = nn.Parameter(torch.randn(1, num_intent_tokens, d_vlm) * 0.02)
-            self.layers = nn.ModuleList([_StubVLMBlock(d_vlm, stub_heads) for _ in range(stub_layers)])
+            self.layers = nn.ModuleList([_StubVLMBlock(d_vlm, n_heads, dropout=drop) for _ in range(n_layers)])
             self.norm_out = nn.LayerNorm(d_vlm)
             self.intent_out_proj = nn.Linear(d_vlm, d_out)
             self.hazard_reason_head = nn.Linear(d_vlm, 4)

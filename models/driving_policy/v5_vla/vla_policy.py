@@ -28,12 +28,17 @@ class DualSystemVLAPolicy(nn.Module):
         stub_vlm: bool = False,
         pool_hw: tuple[int, int] = (4, 6),
         enable_scene_grounding: bool = True,
+        system2_mode: str = "vlm",
+        compact_dim: int = 384,
+        compact_layers: int = 8,
+        compact_heads: int = 8,
     ) -> None:
         super().__init__()
         self.uve_dim = int(uve_dim)
         self.num_cams = int(num_cams)
         self.pool_hw = (int(pool_hw[0]), int(pool_hw[1]))
         self.enable_scene_grounding = bool(enable_scene_grounding)
+        self.system2_mode = "stub" if stub_vlm else str(system2_mode).lower()
 
         self.uve = UniversalVisionEncoder(
             name=backbone_name,
@@ -57,6 +62,10 @@ class DualSystemVLAPolicy(nn.Module):
             d_out=uve_dim,
             num_intent_tokens=num_intent_tokens,
             stub=stub_vlm,
+            system2_mode=self.system2_mode,
+            compact_dim=compact_dim,
+            compact_layers=compact_layers,
+            compact_heads=compact_heads,
         )
         self.system1 = System1FlowActionExpert(
             preset=expert_preset,
