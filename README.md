@@ -154,3 +154,25 @@ terraform init && terraform apply
 ```bash
 make test
 ```
+
+---
+
+## V5 Driving Policy — Experiment Log & Engineering Findings
+
+> **For humans & AI agents cloning this repo**: This section records verified RunPod training runs on the 200-shard UE 5.8 dataset (`modal://fsd-carla-data/ue58_v5_dataset`, 175 train / 25 unseen val episodes, `frame_stride=2`) and the exact architectural lessons learned. See [`docs/FSD_V5_PRODUCTION_GUIDE.md`](docs/FSD_V5_PRODUCTION_GUIDE.md) for adaptation knobs.
+
+### Run Comparison (25 Unseen Validation Episodes)
+
+| Experiment | System 2 Architecture | Grounding Resolution | GPU & Cost | Best `val_loss` | `val_tl_acc` | `val_red_rec` | `val_sign_acc` | `val_solid_iou` (oncoming) | `val_veh_iou` | Modal Checkpoint |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **V5 Qwen2.5-3B LoRA** *(stopped at Ep 3/8)* | Qwen2.5-3B + LoRA (`92.6M` trainable / `3.18B` total) | `4×6` tokens, `16×16` BEV | L40S 48GB (`$0.79/h`, 14.5m/ep) | `1.1877` *(Ep 3)* | `94.4%` | `95.6%` | `95.5%` | `0.2756` | `0.0236` | `driving_policy_v5` |
+| **V5 Compact Scratch** *(12/12 ep completed)* | 8-layer Transformer from scratch (`14.4M` S2 / `88.4M` total) | `4×6` tokens, `16×16` BEV | RTX A6000 48GB (`$0.69/h`, 5.9m/ep, `~$0.82`) | `1.1010` *(Ep 5)* | `95.0%` *(Ep 6)* | `89.8%` *(Ep 6)* → `68.6%` *(Ep 12)* | `97.4%` *(Ep 6)* | `0.3380` *(Ep 11)* | `0.1151` *(Ep 9)* | `driving_policy_v5_compact` |
+| **V5-HD Compact** *(in progress)* | 8-layer Transformer from scratch (`88M` total, 35–45 FPS) | **`9×16` HD tokens (6× finer), `32×32` BEV (4× finer) + `pos_weight`** | RTX A6000 / L40S (`~$0.65`) | *TBD* | *TBD* | *TBD (+FP/FN)* | *TBD (+STOP rec)* | *TBD* | *TBD (+ped/cw)* | `driving_policy_v5_hd` |
+
+### Key Root Causes & Fixes Discovered During V5 Iteration
+1. **Scratch Compact System 2 (`14.4M`) outperformed Qwen2.5-3B LoRA (`3.18B`)** on 200 CARLA episodes: lower `val_loss` (`1.101` vs `1.188`), **2.4× faster per epoch**, **~3× faster inference (35–45 FPS)**, and ~2–3 GB VRAM.
+2. **Label/Channel Alignment (`models/driving_policy/v5_vla/scene_grounding.py`)**: Fixed swapped `SIGN_LABELS` (`CONSTRUCTION`/`YIELD`) and `BEV_CHANNEL_NAMES` so grounding outputs and explanations match `data_pipeline/bev_targets.py` (`0=vehicle, 1=pedestrian, 2=obstacle, 3=drivable, 4=construction, 5=lane_dashed, 6=lane_solid, 7=crosswalk`) 100%.
+3. **BEV Vehicle Ceiling (`0.115` IoU in Compact V5)**: Pooling 6 cameras to `4×6` tokens erased distant/parked/oncoming vehicles. **V5-HD** decouples grounding resolution (`grounding_pool_hw=[9, 16]`, `grounding_bev_grid=32`, per-channel `pos_weight`) while keeping fast `4×6` tokens for System 2/1.
+4. **Late-Epoch Red-Light Overfitting**: `val_red_rec` peaked at `89.8%` (Ep 6) and dropped to `68.6%` (Ep 12). **V5-HD** adds `Dropout(0.25)` to `tl_head`/`sign_head` and photometric brightness/contrast jitter (`±15%`) during training.
+5. **Production `SafetyShield` (`models/driving_policy/v1/safety_shield.py`)**: Added temporal red-light debounce (`2`-frame confirm, `0.5s` hold), smooth progressive braking envelope, crosswalk (`ch 7`) pedestrian caution, and solid-lane (`ch 6`) anti-oncoming steering nudge.
+
