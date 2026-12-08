@@ -32,11 +32,18 @@ class DualSystemVLAPolicy(nn.Module):
         compact_dim: int = 384,
         compact_layers: int = 8,
         compact_heads: int = 8,
+        grounding_bev_grid: int = 16,
+        grounding_pool_hw: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
         self.uve_dim = int(uve_dim)
         self.num_cams = int(num_cams)
         self.pool_hw = (int(pool_hw[0]), int(pool_hw[1]))
+        self.grounding_pool_hw = (
+            (int(grounding_pool_hw[0]), int(grounding_pool_hw[1]))
+            if grounding_pool_hw is not None
+            else None
+        )
         self.enable_scene_grounding = bool(enable_scene_grounding)
         self.system2_mode = "stub" if stub_vlm else str(system2_mode).lower()
 
@@ -52,7 +59,12 @@ class DualSystemVLAPolicy(nn.Module):
         self.cam_emb = nn.Parameter(torch.randn(1, num_cams, 1, uve_dim) * 0.02)
 
         self.grounding = (
-            V5SceneGroundingHead(uve_dim=uve_dim, d_model=uve_dim)
+            V5SceneGroundingHead(
+                uve_dim=uve_dim,
+                d_model=uve_dim,
+                bev_grid_h=int(grounding_bev_grid),
+                bev_grid_w=int(grounding_bev_grid),
+            )
             if self.enable_scene_grounding
             else None
         )
@@ -91,6 +103,23 @@ class DualSystemVLAPolicy(nn.Module):
             "num_cams": self.num_cams,
         }
 
+    def _pool_feats_to_tokens(
+        self,
+        feats: torch.Tensor,
+        pool_hw: tuple[int, int],
+        cam_rays: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        b, n_cam, d, _, _ = feats.shape
+        ph, pw = pool_hw
+        pooled = F.adaptive_avg_pool2d(feats.reshape(b * n_cam, d, feats.shape[-2], feats.shape[-1]), (ph, pw))
+        tok = pooled.flatten(2).transpose(1, 2).reshape(b, n_cam, ph * pw, d)
+        if cam_rays is not None:
+            r = cam_rays.permute(0, 3, 1, 2) if cam_rays.dim() == 4 else cam_rays
+            r_p = F.adaptive_avg_pool2d(r, (ph, pw)).flatten(2).transpose(1, 2)
+            tok = tok + self.ray_proj(r_p).unsqueeze(0)
+        tok = tok + self.cam_emb[:, :n_cam]
+        return tok.reshape(b, n_cam * ph * pw, d)
+
     def extract_uve_tokens(
         self,
         rgb_6cam: torch.Tensor,
@@ -99,19 +128,21 @@ class DualSystemVLAPolicy(nn.Module):
     ):
         """Run Shared UVE once and return compact multi-cam + 3D-ray tokens [B, N_vis, uve_dim]."""
         feats = self.uve(rgb_6cam)  # [B, N_cam, D, Hf, Wf]
-        b, n_cam, d, _, _ = feats.shape
-        ph, pw = self.pool_hw
-        pooled = F.adaptive_avg_pool2d(feats.reshape(b * n_cam, d, feats.shape[-2], feats.shape[-1]), (ph, pw))
-        tok = pooled.flatten(2).transpose(1, 2).reshape(b, n_cam, ph * pw, d)
-        if cam_rays is not None:
-            r = cam_rays.permute(0, 3, 1, 2) if cam_rays.dim() == 4 else cam_rays
-            r_p = F.adaptive_avg_pool2d(r, (ph, pw)).flatten(2).transpose(1, 2)
-            tok = tok + self.ray_proj(r_p).unsqueeze(0)
-        tok = tok + self.cam_emb[:, :n_cam]
-        flat_tok = tok.reshape(b, n_cam * ph * pw, d)
+        flat_tok = self._pool_feats_to_tokens(feats, self.pool_hw, cam_rays=cam_rays)
         if return_feats:
             return flat_tok, feats
         return flat_tok
+
+    def extract_grounding_tokens(
+        self,
+        uve_tok: torch.Tensor,
+        uve_feats: torch.Tensor,
+        cam_rays: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return high-resolution multi-cam tokens for V5SceneGroundingHead when grounding_pool_hw is set."""
+        if self.grounding_pool_hw is None or self.grounding_pool_hw == self.pool_hw:
+            return uve_tok
+        return self._pool_feats_to_tokens(uve_feats, self.grounding_pool_hw, cam_rays=cam_rays)
 
     def compute_loss(
         self,
@@ -158,7 +189,8 @@ class DualSystemVLAPolicy(nn.Module):
         if self.grounding is not None and any(
             x is not None for x in (gt_bev_sem, gt_tl_state, gt_sign_state, gt_tl_hm, gt_ped_hm)
         ):
-            g_pred = self.grounding(uve_tok, uve_feats[:, 0])
+            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
+            g_pred = self.grounding(g_tok, uve_feats[:, 0])
             g_loss, g_stats = self.grounding.compute_loss(
                 g_pred,
                 gt_bev_sem=gt_bev_sem,
@@ -212,5 +244,6 @@ class DualSystemVLAPolicy(nn.Module):
         actions["intent_latents"] = self._cached_intent
         actions["scene_risk_logits"] = self._cached_risk_logits
         if self.grounding is not None:
-            actions["grounding"] = self.grounding(uve_tok, uve_feats[:, 0])
+            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
+            actions["grounding"] = self.grounding(g_tok, uve_feats[:, 0])
         return actions

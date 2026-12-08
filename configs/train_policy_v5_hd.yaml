@@ -1,0 +1,37 @@
+# Driving Policy V5-HD (Compact ~14M System 2 + 9x16 HD Multi-Cam BEV 32x32 + Anti-Overfit TL/Signs + Flow Expert)
+# Production autonomous driving model: sharper BEV than V4 (parked/oncoming cars, peds, crosswalks, solid lanes) + 35-45 FPS.
+seed: 42
+run_name: vla-v5-hd-compact
+dataset_dir: /workspace/datasets/ue58_v5_dataset
+out_dir: /workspace/checkpoints/driving_policy_v5_hd
+modal_remote_dir: /driving_policy_v5_hd
+
+model:
+  backbone_name: convnext_tiny                         # Shared UVE vision encoder (6 cameras)
+  pretrained_backbone: true                            # ImageNet-22k pretrained weights
+  uve_dim: 256                                         # Unified visual token dimension
+  system2_mode: compact                                # Native scratch Transformer (~14.4M params, zero 3B VLM overhead)
+  compact_dim: 384
+  compact_layers: 8
+  compact_heads: 8
+  expert_preset: prod_40m                              # System 1 Flow-Matching Action Expert (~40M params)
+  num_intent_tokens: 16
+  num_waypoints: 16
+  pool_hw: [4, 6]                                      # Fast tokens for System 2 & System 1 (35-45+ FPS)
+  grounding_pool_hw: [9, 16]                           # 6x finer multi-cam spatial tokens for V5SceneGroundingHead BEV
+  grounding_bev_grid: 32                               # 32x32 BEV queries (4x finer than 16x16 -> 1.5m/query)
+  enable_scene_grounding: true                         # 8-ch BEV (pos_weight) + TL/Sign (Dropout 0.25) + 2D heatmaps
+
+training:
+  epochs: 12                                           # Full cosine schedule (~55-65 min on A6000/L40S)
+  batch_size: 20                                       # Fits cleanly in 48GB VRAM (A6000/L40S/A100) with BF16
+  grad_accum_steps: 2                                  # Effective batch size = 40
+  lr: 3.0e-4                                           # Peak LR for System 2, System 1 & HD Scene Grounding
+  backbone_lr_scale: 0.25                              # Backbone fine-tune LR (7.5e-5)
+  weight_decay: 1.5e-2
+  num_workers: 6
+  frame_stride: 2
+  augment: true                                        # Photometric brightness/contrast jitter (+-15%) against TL overfitting
+  precision: bf16
+  grad_clip_norm: 1.0
+  wandb_project: fsd-carla

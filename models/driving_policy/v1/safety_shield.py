@@ -192,24 +192,45 @@ class SafetyShield:
         reason = "CLEAR"
         min_dist = -1.0
 
-        # 1. Traffic light check (index 2 == YELLOW, index 3 == RED)
+        # 1. Traffic light check with temporal debounce/hysteresis (index 2 == YELLOW, index 3 == RED)
+        if not hasattr(self, "_red_streak"):
+            self._red_streak = 0
+            self._red_hold = 0
+        p_green = float(tl_probs[1]) if len(tl_probs) > 1 else 0.0
         p_yellow = float(tl_probs[2]) if len(tl_probs) > 2 else 0.0
         p_red = float(tl_probs[3]) if len(tl_probs) > 3 else 0.0
         eff_tl_dist = tl_dist_m if tl_dist_m > 0.0 else 15.0
-        if p_red >= self.red_light_prob_thresh and eff_tl_dist <= self.red_light_max_dist_m:
+
+        if p_red >= 0.85:
+            self._red_streak = 2
+            self._red_hold = 5
+        elif p_red >= 0.55:
+            self._red_streak += 1
+            if self._red_streak >= 2:
+                self._red_hold = 5
+        else:
+            self._red_streak = 0
+            if p_green >= 0.50:
+                self._red_hold = 0
+            elif self._red_hold > 0:
+                self._red_hold -= 1
+
+        if self._red_hold > 0 and eff_tl_dist <= self.red_light_max_dist_m:
+            # Progressive smooth braking envelope: gentle decel far (12..24m), firm stop near (<6m)
+            decel = 1.9 if eff_tl_dist > 12.0 else self.max_decel_mps2
             stop_margin = max(0.0, eff_tl_dist - 4.0)
-            v_limit = math.sqrt(2.0 * self.max_decel_mps2 * stop_margin)
-            if eff_tl_dist < 6.5:
+            v_limit = math.sqrt(2.0 * decel * stop_margin)
+            if eff_tl_dist < 5.5:
                 v_limit = 0.0
                 safe_stop = max(safe_stop, 0.95)
             else:
-                safe_stop = max(safe_stop, 0.7 if v_limit < 1.0 else safe_stop)
+                safe_stop = max(safe_stop, 0.72 if v_limit < 1.2 else safe_stop)
             safe_speed = min(safe_speed, v_limit)
             reason = "RED_LIGHT"
             min_dist = eff_tl_dist
         elif p_yellow >= 0.60 and 8.0 <= eff_tl_dist <= 22.0:
             stop_margin = max(0.0, eff_tl_dist - 4.5)
-            v_limit = math.sqrt(2.0 * self.max_decel_mps2 * stop_margin)
+            v_limit = math.sqrt(2.0 * 2.1 * stop_margin)
             safe_speed = min(safe_speed, v_limit)
             reason = "RED_LIGHT"
             min_dist = eff_tl_dist
@@ -263,6 +284,15 @@ class SafetyShield:
                 safe_speed = min(safe_speed, v_limit)
                 reason = bev_reason
                 min_dist = bev_dist if min_dist < 0 else min(min_dist, bev_dist)
+
+        # 4. Crosswalk (ch 7) proactive caution when a pedestrian is nearby (more sensitive threshold)
+        if bev_semantic_probs is not None and bev_semantic_probs.shape[0] >= 8:
+            if float(bev_semantic_probs[7].max()) >= 0.50 and float(bev_semantic_probs[1].max()) >= 0.35:
+                if safe_speed > 5.0:
+                    safe_speed = 5.0
+                if reason == "CLEAR":
+                    reason = "PEDESTRIAN_IN_PATH"
+                    min_dist = 12.0
 
         return SafetyOutput(
             target_speed=float(safe_speed),

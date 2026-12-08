@@ -58,6 +58,14 @@ MODE_DEFAULTS = {
         "min_mem": 24,
         "container_disk_gb": 40,
     },
+    "train_policy_hd": {
+        "gpu": "NVIDIA RTX A6000",
+        "image": "runpod/pytorch:2.4.0-py3.11-cuda12.4.1-devel-ubuntu22.04",
+        "pod_name": "fsd-carla-v5-hd",
+        "min_vcpu": 8,
+        "min_mem": 32,
+        "container_disk_gb": 40,
+    },
 }
 
 def _build_self_terminate_trap(
@@ -133,7 +141,6 @@ def build_pod_input(
             env_vars.append({"key": "MODAL_TOKEN_SECRET", "value": modal_tsec})
     if wb_key:
         env_vars.append({"key": "WANDB_API_KEY", "value": wb_key})
-        env_vars.append({"key": "WANDB_BASE_URL", "value": "https://api.forge.coreweave.com"})
     else:
         env_vars.append({"key": "WANDB_MODE", "value": "disabled"})
 
@@ -341,6 +348,36 @@ def build_remote_command(
             f"{modal_args}{post_sync}"
         )
         log_file = "/workspace/train_policy_v5_compact.log"
+    elif mode == "train_policy_hd":
+        install = (
+            "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
+            "pip install --no-cache-dir -q --extra-index-url https://download.pytorch.org/whl/cu124 "
+            "\"torch==2.6.0+cu124\" \"torchvision==0.21.0+cu124\" \"filelock>=3.16.0\" 'numpy>=1.26,<2.0' pyyaml pillow opencv-python-headless "
+            f"einops timm safetensors wandb scipy{modal_pkg} && "
+            "pip install --no-cache-dir -q --force-reinstall --extra-index-url https://download.pytorch.org/whl/cu124 \"nvidia-cudnn-cu12==9.1.0.70\" \"nvidia-cublas-cu12==12.4.5.8\" && "
+            "python3 -c \"import torch, timm; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
+        )
+        pre_sync = (
+            f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
+            f"(modal volume get {modal_ckpt_vol} /driving_policy_v5_hd /workspace/checkpoints/ --force || true) && "
+            if modal_sync
+            else ""
+        )
+        modal_args = (
+            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 2 --resume"
+            if modal_sync
+            else ""
+        )
+        post_sync = (
+            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/driving_policy_v5_hd /driving_policy_v5_hd --force"
+            if modal_sync
+            else ""
+        )
+        run_step = (
+            f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v5 --config configs/train_policy_v5_hd.yaml --require-cuda"
+            f"{modal_args}{post_sync}"
+        )
+        log_file = "/workspace/train_policy_v5_hd.log"
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -351,13 +388,13 @@ def build_remote_command(
         modal_ckpt_vol=modal_ckpt_vol,
         keep_on_error=keep_on_error,
     )
-    inner = f"set -euo pipefail; set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; set +a; {trap_cmd} {repo_sync} && {install} && {run_step}"
+    inner = f"set -euo pipefail; set -a; [ -f /etc/rp_environment ] && . /etc/rp_environment; [ -f /tmp/v5_wandb.env ] && . /tmp/v5_wandb.env; set +a; {trap_cmd} {repo_sync} && {install} && {run_step}"
     return f"bash -lc {shlex.quote('nohup bash -c ' + shlex.quote(inner) + f' > {log_file} 2>&1 < /dev/null &')}"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RunPod V5 (FSD-v15) Unified Collector & Trainer Launcher")
-    parser.add_argument("--mode", required=True, choices=["collect", "train_reality", "train_policy", "train_policy_compact"])
+    parser.add_argument("--mode", required=True, choices=["collect", "train_reality", "train_policy", "train_policy_compact", "train_policy_hd"])
     parser.add_argument("--gpu", default="")
     parser.add_argument("--cloud", default="COMMUNITY", choices=["COMMUNITY", "SECURE"])
     parser.add_argument("--episodes", type=int, default=200)
@@ -490,6 +527,25 @@ def main() -> None:
                     ],
                     check=True,
                 )
+            wb_key_live = _find_wandb_key()
+            if wb_key_live:
+                wb_env_local = Path("/tmp/v5_wandb_upload.env")
+                wb_env_local.write_text(f"WANDB_API_KEY={wb_key_live}\n", encoding="utf-8")
+                subprocess.run(
+                    [
+                        "scp",
+                        "-o",
+                        "StrictHostKeyChecking=no",
+                        "-o",
+                        "ConnectTimeout=15",
+                        "-P",
+                        str(port),
+                        str(wb_env_local),
+                        f"root@{ip}:/tmp/v5_wandb.env",
+                    ],
+                    check=True,
+                )
+                _run_ssh(ip, port, "chmod 600 /tmp/v5_wandb.env", check=True)
             _run_ssh(ip, port, remote_cmd, check=True)
             last_err = None
             break
@@ -505,6 +561,7 @@ def main() -> None:
         "train_reality": "/workspace/train_reality_v5.log",
         "train_policy": "/workspace/train_policy_v5.log",
         "train_policy_compact": "/workspace/train_policy_v5_compact.log",
+        "train_policy_hd": "/workspace/train_policy_v5_hd.log",
     }
     print(f"JOB STARTED ON {pod_id} ({pod['name']}).")
     print(f"Monitor live logs:\n  ssh -o StrictHostKeyChecking=no root@{ip} -p {port} 'tail -n 60 -f {log_map[args.mode]}'")

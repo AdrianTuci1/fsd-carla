@@ -25,7 +25,9 @@ BEV_CHANNEL_NAMES = (
 _TL_CLASS_WEIGHTS = (0.35, 1.50, 2.50, 3.50)          # NONE, GREEN, YELLOW, RED
 _SIGN_CLASS_WEIGHTS = (0.35, 3.50, 2.50, 1.80, 2.50)  # NONE, STOP, CONSTRUCTION, SPEED_LIMIT, YIELD
 # Per-channel BEV weights prioritizing thin lane markings (solid=oncoming separator) & vulnerable road users
-_BEV_CHANNEL_WEIGHTS = (1.50, 2.50, 1.50, 0.80, 2.00, 2.20, 3.00, 2.00)
+_BEV_CHANNEL_WEIGHTS = (2.00, 2.50, 2.00, 0.80, 2.00, 2.20, 3.00, 2.20)
+# Per-channel BCE positive-pixel weights to prevent sparse objects (parked/oncoming cars, peds, obstacles, crosswalks) from collapsing to 0
+_BEV_POS_WEIGHTS = (4.50, 6.00, 4.50, 1.00, 5.00, 3.00, 4.50, 4.00)
 
 
 class V5SceneGroundingHead(nn.Module):
@@ -64,19 +66,33 @@ class V5SceneGroundingHead(nn.Module):
         self.ca2 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_out = nn.LayerNorm(d_model)
 
-        # Lightweight 16x16 -> 128x128 semantic BEV decoder
-        self.bev_decoder = nn.Sequential(
-            nn.ConvTranspose2d(d_model, 128, kernel_size=4, stride=2, padding=1),  # 32x32
-            nn.GroupNorm(8, 128),
-            nn.GELU(),
-            nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),       # 64x64
-            nn.GroupNorm(8, 64),
-            nn.GELU(),
-            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),        # 128x128
-            nn.GroupNorm(8, 32),
-            nn.GELU(),
-            nn.Conv2d(32, bev_channels, kernel_size=3, padding=1),
-        )
+        # Lightweight semantic BEV decoder -> 128x128 (supports 16x16 standard or 32x32 HD grid)
+        if self.bev_grid_h >= 32:
+            self.bev_decoder = nn.Sequential(
+                nn.ConvTranspose2d(d_model, 128, kernel_size=4, stride=2, padding=1),  # 64x64
+                nn.GroupNorm(8, 128),
+                nn.GELU(),
+                nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),       # 128x128
+                nn.GroupNorm(8, 64),
+                nn.GELU(),
+                nn.Conv2d(64, 32, kernel_size=3, padding=1),
+                nn.GroupNorm(8, 32),
+                nn.GELU(),
+                nn.Conv2d(32, bev_channels, kernel_size=3, padding=1),
+            )
+        else:
+            self.bev_decoder = nn.Sequential(
+                nn.ConvTranspose2d(d_model, 128, kernel_size=4, stride=2, padding=1),  # 32x32
+                nn.GroupNorm(8, 128),
+                nn.GELU(),
+                nn.ConvTranspose2d(128, 64, kernel_size=4, stride=2, padding=1),       # 64x64
+                nn.GroupNorm(8, 64),
+                nn.GELU(),
+                nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),        # 128x128
+                nn.GroupNorm(8, 32),
+                nn.GELU(),
+                nn.Conv2d(32, bev_channels, kernel_size=3, padding=1),
+            )
 
         # Front-camera Traffic Light, Traffic Sign & 2D Heatmap heads directly on UVE front feature map
         self.front_refine = nn.Sequential(
@@ -87,9 +103,9 @@ class V5SceneGroundingHead(nn.Module):
             nn.GroupNorm(8, 128),
             nn.GELU(),
         )
-        self.tl_head = nn.Sequential(nn.Linear(128, 128), nn.GELU(), nn.Linear(128, len(TL_LABELS)))
+        self.tl_head = nn.Sequential(nn.Dropout(0.25), nn.Linear(128, 128), nn.GELU(), nn.Dropout(0.15), nn.Linear(128, len(TL_LABELS)))
         self.tl_dist_head = nn.Sequential(nn.Linear(128, 64), nn.GELU(), nn.Linear(64, 1))
-        self.sign_head = nn.Sequential(nn.Linear(128, 128), nn.GELU(), nn.Linear(128, len(SIGN_LABELS)))
+        self.sign_head = nn.Sequential(nn.Dropout(0.25), nn.Linear(128, 128), nn.GELU(), nn.Dropout(0.15), nn.Linear(128, len(SIGN_LABELS)))
         self.sign_dist_head = nn.Sequential(nn.Linear(128, 64), nn.GELU(), nn.Linear(64, 1))
 
         # 2D Front-Cam Heatmaps (TL + Pedestrian) -> upsampled to 36x64
@@ -103,6 +119,7 @@ class V5SceneGroundingHead(nn.Module):
         self.register_buffer("tl_class_weights", torch.tensor(_TL_CLASS_WEIGHTS, dtype=torch.float32), persistent=False)
         self.register_buffer("sign_class_weights", torch.tensor(_SIGN_CLASS_WEIGHTS, dtype=torch.float32), persistent=False)
         self.register_buffer("bev_ch_weights", torch.tensor(_BEV_CHANNEL_WEIGHTS[:bev_channels], dtype=torch.float32), persistent=False)
+        self.register_buffer("bev_pos_weights", torch.tensor(_BEV_POS_WEIGHTS[:bev_channels], dtype=torch.float32).view(1, bev_channels, 1, 1), persistent=False)
 
     def forward(
         self,
@@ -168,16 +185,17 @@ class V5SceneGroundingHead(nn.Module):
                 tgt = F.interpolate(tgt, size=preds["bev_sem_logits"].shape[-2:], mode="bilinear", align_corners=False)
             ch_w = self.bev_ch_weights.to(device=device, dtype=torch.float32)
             ch_w_norm = ch_w / ch_w.mean().clamp_min(1e-6)
+            pos_w = self.bev_pos_weights.to(device=device, dtype=torch.float32)
             bce_per_ch = F.binary_cross_entropy_with_logits(
-                preds["bev_sem_logits"].float(), tgt.float(), reduction="none"
+                preds["bev_sem_logits"].float(), tgt.float(), pos_weight=pos_w, reduction="none"
             ).mean(dim=(0, 2, 3))
             bce = (bce_per_ch * ch_w_norm).mean()
             probs = torch.sigmoid(preds["bev_sem_logits"].float())
             inter = (probs * tgt.float()).sum(dim=(0, 2, 3))
             denom = probs.sum(dim=(0, 2, 3)) + tgt.float().sum(dim=(0, 2, 3)) + 1.0
             dice = 1.0 - (2.0 * inter + 1.0) / denom
-            bev_l = (bce + 0.65 * (dice * ch_w_norm).mean()).to(dtype)
-            total = total + 1.2 * bev_l
+            bev_l = (bce + 0.75 * (dice * ch_w_norm).mean()).to(dtype)
+            total = total + 1.3 * bev_l
             stats["ground_bev"] = float(bev_l.item())
 
         if gt_tl_state is not None:

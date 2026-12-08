@@ -22,9 +22,10 @@ from training.finetune_ue58_perception import _decode_jpg_rgb
 class UE58VLADataset(Dataset):
     """Frame-level loader over ue58_v5_dataset .npz shards with full BEV/TL/Sign/Ped/Caption supervision."""
 
-    def __init__(self, shard_paths: list[Path], frame_stride: int = 2) -> None:
+    def __init__(self, shard_paths: list[Path], frame_stride: int = 2, augment: bool = False) -> None:
         self.shards: list[dict] = []
         self.index: list[tuple[int, int]] = []
+        self.augment = bool(augment)
         stride = max(1, int(frame_stride))
         for sp in shard_paths:
             blob = np.load(sp, allow_pickle=True)
@@ -75,6 +76,11 @@ class UE58VLADataset(Dataset):
         s = self.shards[si]
         cams = np.stack([_decode_jpg_rgb(bytes(s["cam_jpgs"][fi, ci])) for ci in range(6)], axis=0)
         rgb = torch.from_numpy(cams).permute(0, 3, 1, 2).float() / 255.0
+        if self.augment:
+            # Mild photometric jitter (brightness/contrast +-15%) to prevent TL/sign overfitting
+            gain = float(torch.empty(1).uniform_(0.85, 1.15).item())
+            bias = float(torch.empty(1).uniform_(-0.06, 0.06).item())
+            rgb = (rgb * gain + bias).clamp_(0.0, 1.0)
         red_tl = 1.0 if int(s["tl_states"][fi]) == 3 else 0.0
         risk = np.array(
             [s["haz_flags"][fi, 0], s["haz_flags"][fi, 1], red_tl, s["stop_flags"][fi]],
@@ -152,8 +158,12 @@ def train_vla_v5(
 
     t_cfg = cfg["training"]
     m_cfg = cfg["model"]
-    train_ds = UE58VLADataset(train_shards, frame_stride=int(t_cfg.get("frame_stride", 2)))
-    val_ds = UE58VLADataset(val_shards, frame_stride=int(t_cfg.get("frame_stride", 2)))
+    train_ds = UE58VLADataset(
+        train_shards,
+        frame_stride=int(t_cfg.get("frame_stride", 2)),
+        augment=bool(t_cfg.get("augment", False)),
+    )
+    val_ds = UE58VLADataset(val_shards, frame_stride=int(t_cfg.get("frame_stride", 2)), augment=False)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if require_cuda and device.type != "cuda":
@@ -195,6 +205,12 @@ def train_vla_v5(
         compact_dim=int(m_cfg.get("compact_dim", 384)),
         compact_layers=int(m_cfg.get("compact_layers", 8)),
         compact_heads=int(m_cfg.get("compact_heads", 8)),
+        grounding_bev_grid=int(m_cfg.get("grounding_bev_grid", 16)),
+        grounding_pool_hw=(
+            tuple(m_cfg["grounding_pool_hw"])  # type: ignore[arg-type]
+            if m_cfg.get("grounding_pool_hw")
+            else None
+        ),
     ).to(device)
     modal_remote_dir = str(cfg.get("modal_remote_dir", "/driving_policy_v5"))
     n_tot = sum(p.numel() for p in model.parameters()) / 1e6
@@ -222,8 +238,9 @@ def train_vla_v5(
         try:
             import wandb
 
-            wandb.init(project=str(wb_proj), name="vla-v5-runpod", config=cfg)
-        except Exception:
+            wandb.init(project=str(wb_proj), name=str(cfg.get("run_name", "vla-v5-runpod")), config=cfg)
+        except Exception as exc:
+            print(f"[VLA V5][WARN] W&B init skipped: {exc}", flush=True)
             wb_proj = None
 
     best_val = float("inf")
@@ -311,8 +328,8 @@ def train_vla_v5(
         model.eval()
         v_loss = 0.0
         v_steps = 0
-        tl_ok = tl_tot = red_ok = red_tot = sign_ok = sign_tot = 0
-        solid_inter = solid_union = veh_inter = veh_union = 0.0
+        tl_ok = tl_tot = red_tp = red_fp = red_fn = sign_ok = sign_tot = stop_tp = stop_tot = 0
+        solid_inter = solid_union = veh_inter = veh_union = ped_inter = ped_union = cw_inter = cw_union = 0.0
         with torch.no_grad():
             for batch in val_loader:
                 rgb_v = batch["rgb_6cam"].to(device, non_blocking=True)
@@ -341,25 +358,35 @@ def train_vla_v5(
                     )
                     if model.grounding is not None:
                         u_tok, u_feats = model.extract_uve_tokens(rgb_v, cam_rays=rays, return_feats=True)
-                        gp = model.grounding(u_tok, u_feats[:, 0])
+                        g_tok = model.extract_grounding_tokens(u_tok, u_feats, cam_rays=rays)
+                        gp = model.grounding(g_tok, u_feats[:, 0])
                         tl_pred = gp["tl_logits"].argmax(dim=-1)
                         tl_ok += int((tl_pred == tl_v).sum().item())
                         tl_tot += int(tl_v.numel())
-                        red_m = tl_v == 3
-                        red_ok += int(((tl_pred == 3) & red_m).sum().item())
-                        red_tot += int(red_m.sum().item())
+                        red_gt = tl_v == 3
+                        red_pr = tl_pred == 3
+                        red_tp += int((red_pr & red_gt).sum().item())
+                        red_fp += int((red_pr & (~red_gt)).sum().item())
+                        red_fn += int(((~red_pr) & red_gt).sum().item())
                         sg_pred = gp["sign_logits"].argmax(dim=-1)
                         sign_ok += int((sg_pred == sg_v).sum().item())
                         sign_tot += int(sg_v.numel())
+                        stop_m = sg_v == 1
+                        stop_tp += int(((sg_pred == 1) & stop_m).sum().item())
+                        stop_tot += int(stop_m.sum().item())
                         bev_p = torch.sigmoid(gp["bev_sem_logits"].float()) > 0.5
                         bev_gt = bev_v.float()
                         if bev_gt.shape[-2:] != bev_p.shape[-2:]:
                             bev_gt = torch.nn.functional.interpolate(bev_gt, size=bev_p.shape[-2:], mode="bilinear", align_corners=False)
                         bev_gt_b = bev_gt > 0.5
-                        solid_inter += float((bev_p[:, 6] & bev_gt_b[:, 6]).sum().item())
-                        solid_union += float((bev_p[:, 6] | bev_gt_b[:, 6]).sum().item())
                         veh_inter += float((bev_p[:, 0] & bev_gt_b[:, 0]).sum().item())
                         veh_union += float((bev_p[:, 0] | bev_gt_b[:, 0]).sum().item())
+                        ped_inter += float((bev_p[:, 1] & bev_gt_b[:, 1]).sum().item())
+                        ped_union += float((bev_p[:, 1] | bev_gt_b[:, 1]).sum().item())
+                        solid_inter += float((bev_p[:, 6] & bev_gt_b[:, 6]).sum().item())
+                        solid_union += float((bev_p[:, 6] | bev_gt_b[:, 6]).sum().item())
+                        cw_inter += float((bev_p[:, 7] & bev_gt_b[:, 7]).sum().item())
+                        cw_union += float((bev_p[:, 7] | bev_gt_b[:, 7]).sum().item())
                 v_loss += v_stats["total"]
                 v_steps += 1
 
@@ -368,10 +395,16 @@ def train_vla_v5(
             "train_loss": round(tr_loss / max(1, steps), 4),
             "val_loss": round(v_loss / max(1, v_steps), 4),
             "val_tl_acc": round(tl_ok / max(1, tl_tot), 4),
-            "val_red_rec": round(red_ok / max(1, red_tot), 4) if red_tot > 0 else -1.0,
+            "val_red_rec": round(red_tp / max(1, red_tp + red_fn), 4) if (red_tp + red_fn) > 0 else -1.0,
+            "val_red_prec": round(red_tp / max(1, red_tp + red_fp), 4) if (red_tp + red_fp) > 0 else -1.0,
+            "val_red_fp": red_fp,
+            "val_red_fn": red_fn,
             "val_sign_acc": round(sign_ok / max(1, sign_tot), 4),
-            "val_solid_iou": round(solid_inter / max(1.0, solid_union), 4),
+            "val_stop_rec": round(stop_tp / max(1, stop_tot), 4) if stop_tot > 0 else -1.0,
             "val_veh_iou": round(veh_inter / max(1.0, veh_union), 4),
+            "val_ped_iou": round(ped_inter / max(1.0, ped_union), 4),
+            "val_solid_iou": round(solid_inter / max(1.0, solid_union), 4),
+            "val_cw_iou": round(cw_inter / max(1.0, cw_union), 4),
             "sec": round(time.perf_counter() - t0, 1),
         }
         history.append(row)

@@ -200,6 +200,12 @@ class AutonomousDrivingEngine:
                 compact_dim=int(vla_cfg.get("compact_dim", 384)),
                 compact_layers=int(vla_cfg.get("compact_layers", 8)),
                 compact_heads=int(vla_cfg.get("compact_heads", 8)),
+                grounding_bev_grid=int(vla_cfg.get("grounding_bev_grid", 16)),
+                grounding_pool_hw=(
+                    tuple(vla_cfg["grounding_pool_hw"])  # type: ignore[arg-type]
+                    if vla_cfg.get("grounding_pool_hw")
+                    else None
+                ),
             ).to(self.device).eval()
             vla_sd = vla_blob["model"] if isinstance(vla_blob, dict) and "model" in vla_blob else vla_blob
             self.vla_v2.load_state_dict(vla_sd, strict=False)
