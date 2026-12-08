@@ -262,14 +262,14 @@ def build_remote_command(
         )
         pre_sync = (
             f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
-            f"mkdir -p /workspace/checkpoints/driving_policy_v5 && "
-            f"modal volume get {modal_ckpt_vol} /driving_policy_v5/shared_uve_best.pt /workspace/checkpoints/driving_policy_v5/ --force && "
+            f"mkdir -p /workspace/checkpoints/driving_policy_v5_hd && "
+            f"modal volume get {modal_ckpt_vol} /driving_policy_v5_hd/shared_uve_best.pt /workspace/checkpoints/driving_policy_v5_hd/ --force && "
             f"(modal volume get {modal_ckpt_vol} /reality_view_v5 /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
         )
         uve_arg = (
-            " --uve-ckpt /workspace/checkpoints/driving_policy_v5/shared_uve_best.pt"
+            " --uve-ckpt /workspace/checkpoints/driving_policy_v5_hd/shared_uve_best.pt"
             if modal_sync
             else " --allow-untrained-uve"
         )
