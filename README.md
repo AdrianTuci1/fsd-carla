@@ -157,9 +157,61 @@ make test
 
 ---
 
-## V5 Driving Policy — Experiment Log & Engineering Findings
+## V5 Driving Policy & Reality View — Architecture, Experiment Log & Findings
 
-> **For humans & AI agents cloning this repo**: This section records verified RunPod training runs on the 200-shard UE 5.8 dataset (`modal://fsd-carla-data/ue58_v5_dataset`, 175 train / 25 unseen val episodes, `frame_stride=2`) and the exact architectural lessons learned. See [`docs/FSD_V5_PRODUCTION_GUIDE.md`](docs/FSD_V5_PRODUCTION_GUIDE.md) for adaptation knobs.
+> **For humans & AI agents cloning this repo**: This section records the complete V5 architecture, verified RunPod training runs on the 200-shard UE 5.8 dataset (`modal://fsd-carla-data/ue58_v5_dataset`, 175 train / 25 unseen val episodes, `frame_stride=2`), and the exact architectural lessons learned. See [`docs/FSD_V5_PRODUCTION_GUIDE.md`](docs/FSD_V5_PRODUCTION_GUIDE.md) for adaptation knobs.
+
+### V5-HD Autonomous Driving Policy (End-to-End Dual-System + HD BEV Grounding)
+
+```text
+6 Cameras RGB (288x512) + 3D Plücker Rays
+        │
+        ▼
+┌──────────────────────────────────────────────────────────┐
+│ Shared UVE (ConvNeXt-Tiny FPN, 256-dim)                  │  models/common/uve_backbone.py
+└──────┬────────────────────────────────────┬──────────────┘
+       │ 9x16 HD tokens (6x finer)          │ 4x6 fast tokens (144 tokens)
+       ▼                                    ▼
+┌────────────────────────────────┐  ┌────────────────────────────────────────────┐
+│ V5SceneGroundingHead (HD BEV)  │  │ System 2: Compact Transformer (~14.4M)     │  5–10 Hz
+│  • 32x32 -> 128x128 BEV (8-ch) │  │  • 8 layers, d=384, 8 heads (from scratch) │  (Qwen2.5-3B
+│  • Solid/Dashed Lanes, Cars,   │  │  • Fuses 6-cam + nav_cmd -> 16 intents     │   optional)
+│    Peds, Obstacles, Crosswalk  │  └─────────────────────┬──────────────────────┘
+│  • TL (4-cl + dist + 2D HM)    │                        ▼
+│  • Signs (5-cl + dist)         │  ┌────────────────────────────────────────────┐
+│  • 2D Ped HM + Camera Saliency │  │ System 1: Flow-Matching Expert (~40M)      │  35–45 FPS
+└──────┬─────────────────────────┘  │  • 16 waypoints (3.2s) + steer/thr/brake   │
+       │                            └─────────────────────┬──────────────────────┘
+       ▼                                                  ▼
+┌────────────────────────────────────────────────────────────────────────────────┐
+│ Deterministic Safety Shield (models/driving_policy/v1/safety_shield.py)        │
+│  • Temporal red-light debounce (2-frame confirm, 0.5s hold) + smooth ramp      │
+│  • STOP / YIELD / WORK_ZONE / Crosswalk pedestrian caution                     │
+│  • Anti-Oncoming Lane Guard (steering nudge away from solid_lane ch 6)         │
+└────────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Reality View V5 (Optional Decoupled 3D Drone World Model — SANA-Sprint 0.6B + Self-Forcing)
+
+```text
+6 Cameras RGB ──► Shared UVE (frozen from V5-HD) ──► 144 3D-ray tokens
+                                                            │
+Kinematics (speed, steer, brake, yaw) + Drone Pose (x,y,z) ─┤
+                                                            ▼
+                                             UVEMultiCamConditioner
+                                                            │
+   ┌──────────── KV-Cache (last 12 frames) + prev_latent (Self-Conditioning)
+   ▼                                                        ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ SANA-Sprint 0.6B Causal DiT (Linear Attention + Temporal Attention)     │
+│  • Stage 1 MeanFlow (2 steps) + Stage 2 Self-Forcing temporal rollout   │
+│  • Generates 6-frame chunks in 32x compressed latent space [32, 14, 24] │
+└──────────────────────────────────┬──────────────────────────────────────┘
+                                   ▼
+                     DC-AE 32x Decoder (frozen)
+                                   ▼
+               Rotatable 3D Drone Reality View (448x768)
+```
 
 ### Run Comparison (25 Unseen Validation Episodes)
 
