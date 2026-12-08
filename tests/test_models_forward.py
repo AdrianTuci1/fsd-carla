@@ -430,8 +430,81 @@ def test_modal_volume_sync_and_runpod_v5_commands(tmp_path, monkeypatch) -> None
     assert "--modal-volume fsd-carla-data" in cmd_collect
     assert "modal volume put fsd-carla-data /workspace/datasets/ue58_v5_dataset /ue58_v5_dataset --force" in cmd_collect
     assert "modal volume get fsd-carla-data /ue58_v5_dataset" in cmd_reality
-    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/reality_view_v2 /reality_view_v2 --force" in cmd_reality
+    assert "--uve-ckpt /workspace/checkpoints/driving_policy_v5/shared_uve_best.pt" in cmd_reality
+    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/reality_view_v5 /reality_view_v5 --force" in cmd_reality
     assert "modal volume get fsd-carla-data /ue58_v5_dataset" in cmd_policy
-    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/driving_policy_v2 /driving_policy_v2 --force" in cmd_policy
+    assert "modal volume put fsd-carla-checkpoints /workspace/checkpoints/driving_policy_v5 /driving_policy_v5 --force" in cmd_policy
     assert "modal volume" not in cmd_no_modal
+
+
+def test_v5_native_scene_grounding_cot_and_uve_export() -> None:
+    from models.driving_policy.v5_vla import DualSystemVLAPolicy, V5SceneGroundingHead
+
+    calibs, _ = load_sensor_rig("configs/sensors.yaml")
+    rays = compute_static_camera_rays(calibs, 9, 16)
+    v5 = DualSystemVLAPolicy(
+        backbone_name="tiny_stub",
+        uve_dim=64,
+        expert_preset="tiny",
+        num_intent_tokens=6,
+        num_waypoints=16,
+        pretrained_backbone=False,
+        stub_vlm=True,
+        enable_scene_grounding=True,
+    )
+    rgb = torch.rand(2, 6, 3, 288, 512)
+    route = torch.rand(2, 10, 2) * 15.0
+    ego_spd = torch.tensor([6.5, 0.2])
+    gt_wps = torch.rand(2, 16, 2) * 18.0
+    gt_ctrl = torch.zeros(2, 3)
+    gt_spd = torch.tensor([7.0, 0.0])
+    gt_stop = torch.tensor([0.0, 1.0])
+    gt_bev = torch.randint(0, 2, (2, 8, 128, 128)).float()
+    gt_tl = torch.tensor([1, 3], dtype=torch.long)
+    gt_tl_d = torch.tensor([18.0, 12.5])
+    gt_sign = torch.tensor([0, 1], dtype=torch.long)
+    gt_sign_d = torch.tensor([-1.0, 9.0])
+    gt_hm = torch.rand(2, 36, 64)
+
+    loss, stats = v5.compute_loss(
+        rgb_6cam=rgb,
+        gt_waypoints=gt_wps,
+        gt_controls=gt_ctrl,
+        gt_speed=gt_spd,
+        gt_stop=gt_stop,
+        route_waypoints=route,
+        ego_speed=ego_spd,
+        cam_rays=rays,
+        caption_texts=["Green light cruise", "Red light stop for pedestrian"],
+        gt_bev_sem=gt_bev,
+        gt_tl_state=gt_tl,
+        gt_tl_dist=gt_tl_d,
+        gt_sign_state=gt_sign,
+        gt_sign_dist=gt_sign_d,
+        gt_tl_hm=gt_hm,
+        gt_ped_hm=gt_hm,
+    )
+    assert torch.isfinite(loss) and "ground_bev" in stats and "ground_tl" in stats
+    loss.backward()
+    assert v5.grounding is not None and v5.grounding.tl_head[0].weight.grad is not None
+
+    with torch.no_grad():
+        tick = v5.step(rgb[:1], route[:1], ego_spd[:1], cam_rays=rays, step_idx=0, return_attn=True)
+        assert "grounding" in tick and tick["grounding"]["bev_sem_logits"].shape == (1, 8, 128, 128)
+        assert tick["cam_saliency"].shape == (1, 144)
+
+    uve_state = v5.export_shared_uve_state()
+    assert set(("uve", "ray_proj", "cam_emb", "pool_hw")).issubset(uve_state.keys())
+    expl = V5SceneGroundingHead.build_grounded_explanation(
+        tl_state="RED",
+        tl_dist_m=14.0,
+        sign_state="STOP",
+        sign_dist_m=10.0,
+        bev_probs=None,
+        risk_probs=[0.1, 0.8, 0.9, 0.7],
+        nav_label="STOP_RED_LIGHT",
+        stop_prob=0.85,
+        target_speed_mps=0.0,
+    )
+    assert "RED traffic light at 14m" in expl and "braking to stop" in expl
 

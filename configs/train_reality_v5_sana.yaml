@@ -1,0 +1,32 @@
+# Reality View V5 (SANA-Sprint 0.6B + DC-AE 32x Warm-Start Self-Forcing on Frozen Shared UVE)
+seed: 42
+dataset_dir: /workspace/datasets/ue58_v5_dataset
+out_dir: /workspace/checkpoints/reality_view_v5
+latent_cache_dir: /workspace/datasets/ue58_v5_sana_latents
+
+model:
+  sana_model_id: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
+  latent_channels: 32
+  uve_dim: 256
+  uve_backbone_name: convnext_tiny
+  d_model: 512
+  depth: 8
+  n_heads: 8
+  chunk_frames: 6
+  max_cache_frames: 12
+  drone_hw: [448, 768]
+  warm_start_sigma: 0.35
+  num_sample_steps: 2
+
+training:
+  stage1_epochs: 4
+  stage2_epochs: 2
+  batch_size: 6
+  num_workers: 6
+  frame_stride: 3
+  lr_stage1: 1.5e-4
+  lr_stage2: 6.0e-5
+  weight_decay: 1.0e-2
+  precision: bf16
+  grad_clip_norm: 1.0
+  wandb_project: fsd-carla

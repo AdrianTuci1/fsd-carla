@@ -39,6 +39,27 @@ End-to-end modular vision-only autonomous driving system combining **closed-loop
 
 ---
 
+## V5 Architecture — Tesla FSD v15 Paradigm (In Progress)
+
+Next-generation **V5** stack upgrading both closed-loop control and generative Reality View around a single shared encoder (see [`docs/FSD_V15_V5_BLUEPRINT.md`](docs/FSD_V15_V5_BLUEPRINT.md)):
+
+- **Driving Policy V5 ([`models/driving_policy/v5_vla/`](models/driving_policy/v5_vla/__init__.py))**:
+  - **Shared Universal Vision Encoder (`ConvNeXt-Tiny`)** with 3D camera ray & camera embeddings, exported via `shared_uve_best.pt` so Policy V5 and Reality View V5 share the exact same latent space.
+  - **Native V5 Scene Grounding & Explainable AI ([`scene_grounding.py`](models/driving_policy/v5_vla/scene_grounding.py))**: Decodes `8 × 128 × 128` semantic BEV (drivable road, solid/dashed lanes, crosswalks, vehicles, pedestrians, work zones, ego route), traffic light state + distance, traffic sign state + distance, and front-camera 2D TL/pedestrian heatmaps **directly from V5's Shared UVE** (zero V4 fallback).
+  - **System 2 VLM (`Qwen/Qwen2.5-3B-Instruct` LoRA, 5–10 Hz)**: Jointly trained on `scene_captions` for natural-language CoT scene explanations + 4-class hazard risk attribution (`vehicle`, `pedestrian`, `red_light`, `stop_sign`) + `16` continuous decision latents.
+  - **System 1 Flow-Matching Action Expert (`prod_40m`, 20–30 Hz)**: Deterministic 2-step Rectified Flow predicting `16` waypoints, target speed, stop probability, `[steer, throttle, brake]`, and per-camera Cross-Attention Saliency.
+- **Reality View V5 ([`sana_self_forcing.py`](models/reality_view/sana_self_forcing.py))**:
+  - **`SANA-Sprint 0.6B` LoRA + `DC-AE 32×`** + `ZeroInitCausalTemporalBlock` (Rolling KV-Cache, Warm-Start Self-Forcing) conditioned strictly on the frozen `Shared UVE` of Policy V5, with automatic per-epoch GT-vs-Pred visual PSNR verification.
+
+| V5 Milestone | Status | Details |
+|---|---|---|
+| **UE 5.8 Unified Dataset (`ue58_v5_dataset`)** | **Completed** | `200` compressed multi-town `.npz` shards (`Town10HD`, `Town15`, `Town03`, `Town04`, `Town05`) stored in Modal (`fsd-carla-data`) |
+| **V5 Modular Architecture + Native XAI & UVE Parity Fixes** | **Completed (Code Ready)** | `v5_vla` scene grounding + CoT + System 1 saliency + SANA-SF velocity & UVE alignment ready for sequential V5 training |
+| **Driving Policy V5 Training & Closed-Loop Eval** | Pending Compute | Train `train_vla_v5.py` -> export `shared_uve_best.pt` |
+| **Reality View V5 Training (`Stage 1 -> Stage 2`)** | Pending Policy V5 | Conditioned on frozen `shared_uve_best.pt` + per-epoch PNG preview gate |
+
+---
+
 ## Architecture & Latency Budget
 
 ```text

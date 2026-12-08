@@ -18,6 +18,13 @@ from models.common.geometry import SIGN_LABELS, CameraCalibration, compute_stati
 from models.common.overlay_renderer import OverlayRenderer
 from models.common.uve_backbone import MultiCamBackbone
 from models.driving_policy.v1 import DecisionPolicy, PurePursuitPID, SafetyShield, VectorSpaceEncoder, expand_legacy_bev_state_dict
+from models.driving_policy.v5_vla import (
+    NAV_VOCAB,
+    SIGN_LABELS as V5_SIGN_LABELS,
+    TL_LABELS as V5_TL_LABELS,
+    DualSystemVLAPolicy,
+    V5SceneGroundingHead,
+)
 from models.reality_view import FrozenCausalVAE, RealityViewDiT, SanaSelfForcingRealityView
 
 _TL_STATES = ("NONE", "GREEN", "YELLOW", "RED")
@@ -31,6 +38,8 @@ class AutonomousDrivingEngine:
         policy_cfg_path: str | Path = "configs/train_policy.yaml",
         diffusion_cfg_path: str | Path = "configs/train_diffusion.yaml",
         policy_ckpt: str | Path | None = None,
+        vla_v2_ckpt: str | Path | None = None,
+        vla_v5_ckpt: str | Path | None = None,
         sana_ckpt: str | Path | None = None,
         dit_ckpt: str | Path | None = None,
         use_tiny_stub: bool = False,
@@ -167,6 +176,29 @@ class AutonomousDrivingEngine:
         self._last_latent: torch.Tensor | None = None
         self._last_depth_logits: torch.Tensor | None = None
         self._last_bev_sem_logits: torch.Tensor | None = None
+        self._sana_frame_buf: list[np.ndarray] = []
+        self.vla_v2: DualSystemVLAPolicy | None = None
+        self._vla_step_idx: int = 0
+        self._vla_rays: torch.Tensor | None = None
+
+        active_vla_ckpt = vla_v5_ckpt or vla_v2_ckpt
+        if active_vla_ckpt and Path(active_vla_ckpt).is_file():
+            vla_blob = torch.load(active_vla_ckpt, map_location=self.device, weights_only=False)
+            vla_cfg = (vla_blob.get("config") or {}).get("model", {}) if isinstance(vla_blob, dict) else {}
+            self.vla_v2 = DualSystemVLAPolicy(
+                backbone_name=str(vla_cfg.get("backbone_name", "convnext_tiny")),
+                uve_dim=int(vla_cfg.get("uve_dim", 256)),
+                vlm_model_id=str(vla_cfg.get("vlm_model_id", "Qwen/Qwen2.5-3B-Instruct")),
+                expert_preset=str(vla_cfg.get("expert_preset", "prod_40m")),
+                num_intent_tokens=int(vla_cfg.get("num_intent_tokens", 16)),
+                num_waypoints=int(vla_cfg.get("num_waypoints", 16)),
+                pretrained_backbone=False,
+                stub_vlm=use_tiny_stub,
+                pool_hw=tuple(vla_cfg.get("pool_hw", [4, 6])),  # type: ignore[arg-type]
+                enable_scene_grounding=bool(vla_cfg.get("enable_scene_grounding", True)),
+            ).to(self.device).eval()
+            vla_sd = vla_blob["model"] if isinstance(vla_blob, dict) and "model" in vla_blob else vla_blob
+            self.vla_v2.load_state_dict(vla_sd, strict=False)
 
     def _load_prefixed(self, state: dict[str, torch.Tensor]) -> None:
         bb_s = {k.removeprefix("backbone."): v for k, v in state.items() if k.startswith("backbone.")}
@@ -190,7 +222,11 @@ class AutonomousDrivingEngine:
         self._last_bev_sem_logits = None
         self._sana_kv_cache = None
         self._sana_last_latent = None
+        self._sana_frame_buf = []
         self._last_uve_feats = None
+        self._vla_step_idx = 0
+        if self.vla_v2 is not None:
+            self.vla_v2.reset_temporal()
 
     @torch.no_grad()
     def step_control(
@@ -203,8 +239,17 @@ class AutonomousDrivingEngine:
         front_rgb_hr: np.ndarray | None = None,
         return_xai: bool = True,
         dt: float = 0.05,
+        nav_command: int = 4,
     ) -> dict:
-        """Execute Modules 1 (with 256x256 BEV/Voxels/TL/Signs/Hazard) + 2 + PID + XAI attribution."""
+        """Execute Modules 1 + 2 + PID + XAI (or DualSystemVLAPolicy V2 when vla_v2_ckpt is loaded)."""
+        if self.vla_v2 is not None:
+            return self._step_control_vla_v2(
+                rgb_6cam=rgb_6cam,
+                route_waypoints=route_waypoints,
+                ego_speed=ego_speed,
+                calibs=calibs,
+                nav_command=nav_command,
+            )
         t0 = time.perf_counter()
         in_dtype = torch.float16 if self.use_fp16 else torch.float32
         imgs = torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device)
@@ -348,6 +393,159 @@ class AutonomousDrivingEngine:
         }
 
     @torch.no_grad()
+    def _step_control_vla_v2(
+        self,
+        rgb_6cam: np.ndarray,
+        route_waypoints: np.ndarray,
+        ego_speed: float,
+        calibs: list[CameraCalibration],
+        nav_command: int = 4,
+    ) -> dict:
+        """Execute V2 Dual-System VLA (Shared UVE + Qwen2.5-3B LoRA + System 1 Flow Expert)."""
+        assert self.vla_v2 is not None
+        t0 = time.perf_counter()
+        if self._vla_rays is None:
+            self._vla_rays = compute_static_camera_rays(calibs, 18, 32).to(self.device)
+        imgs = torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device).float() / 255.0
+        route_t = torch.from_numpy(np.asarray(route_waypoints, dtype=np.float32)).unsqueeze(0).to(self.device)
+        speed_t = torch.tensor([float(ego_speed)], device=self.device, dtype=torch.float32)
+        nav_map = {1: 1, 2: 2, 3: 3, 4: 0, 5: 4, 6: 5}
+        nav_id = torch.tensor([nav_map.get(int(nav_command), 0)], device=self.device, dtype=torch.long)
+
+        with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16 or self.use_fp16):
+            out = self.vla_v2.step(
+                rgb_6cam=imgs,
+                route_waypoints=route_t,
+                ego_speed=speed_t,
+                cam_rays=self._vla_rays,
+                nav_command_ids=nav_id,
+                step_idx=self._vla_step_idx,
+                s2_period=3,
+                num_flow_steps=2,
+            )
+        self._vla_step_idx += 1
+        self._last_uve_feats = out["uve_tokens"].detach()
+
+        wps = out["waypoints"][0].float().cpu().numpy()
+        steer = float(np.clip(out["steer"][0].float().cpu().item(), -1.0, 1.0))
+        throttle = float(np.clip(out["throttle"][0].float().cpu().item(), 0.0, 1.0))
+        brake = float(np.clip(out["brake"][0].float().cpu().item(), 0.0, 1.0))
+        tgt_speed = float(max(0.0, out["target_speed"][0, 0].float().cpu().item()))
+        stop_prob = float(torch.sigmoid(out["stop_logit"][0, 0].float()).cpu().item())
+        risk_logits = out.get("scene_risk_logits")
+        risk_probs = (
+            torch.sigmoid(risk_logits[0].float()).cpu().numpy()
+            if risk_logits is not None
+            else np.zeros(4, dtype=np.float32)
+        )
+        cam_sal = out.get("cam_saliency")
+        cam_sal_np = cam_sal[0].float().cpu().numpy() if cam_sal is not None else None
+
+        g = out.get("grounding")
+        if g is not None:
+            bev_probs = torch.sigmoid(g["bev_sem_logits"][0].float()).cpu().numpy()
+            tl_probs = torch.softmax(g["tl_logits"][0].float(), dim=-1).cpu().numpy()
+            tl_idx = int(np.argmax(tl_probs))
+            tl_state = V5_TL_LABELS[tl_idx]
+            tl_conf = float(tl_probs[tl_idx])
+            tl_dist_m = float(g["tl_dist"][0, 0].float().cpu().item())
+            sign_probs = torch.softmax(g["sign_logits"][0].float(), dim=-1).cpu().numpy()
+            sign_idx = int(np.argmax(sign_probs))
+            sign_state = V5_SIGN_LABELS[sign_idx]
+            sign_conf = float(sign_probs[sign_idx])
+            sign_dist_m = float(g["sign_dist"][0, 0].float().cpu().item())
+            tl_hm = torch.sigmoid(g["tl_hm_logits"][0, 0].float()).cpu().numpy()
+            ped_hm = torch.sigmoid(g["ped_hm_logits"][0, 0].float()).cpu().numpy()
+            safe = self.safety_shield.filter_controls(
+                waypoints_ego=wps,
+                target_speed=tgt_speed,
+                stop_prob=stop_prob,
+                bev_semantic_probs=bev_probs,
+                tl_probs=tl_probs,
+                tl_dist_m=tl_dist_m,
+                sign_probs=sign_probs,
+                sign_dist_m=sign_dist_m,
+            )
+            tgt_speed = safe.target_speed
+            stop_prob = safe.stop_prob
+            reason = safe.reason
+            min_haz = safe.min_hazard_dist_m
+            if reason != "CLEAR":
+                brake = max(brake, 0.75 if stop_prob >= 0.7 else 0.4)
+                throttle = 0.0 if brake > 0.2 else throttle
+        else:
+            bev_probs = None
+            tl_probs = np.array([1.0 - risk_probs[2], 0.0, 0.0, risk_probs[2]], dtype=np.float32)
+            tl_state = "RED" if risk_probs[2] >= 0.55 else "GREEN"
+            tl_conf = float(risk_probs[2] if risk_probs[2] >= 0.55 else 1.0 - risk_probs[2])
+            tl_dist_m = -1.0
+            sign_probs = np.zeros(len(V5_SIGN_LABELS), dtype=np.float32)
+            sign_state = "STOP" if risk_probs[3] >= 0.55 else "NONE"
+            sign_conf = float(risk_probs[3])
+            sign_dist_m = -1.0
+            tl_hm = None
+            ped_hm = None
+            min_haz = 999.0
+            reason = "CLEAR"
+            if risk_probs[2] >= 0.55:
+                reason = "RED_LIGHT"
+            elif risk_probs[1] >= 0.55:
+                reason = "PEDESTRIAN_IN_PATH"
+            elif risk_probs[0] >= 0.55:
+                reason = "OBSTACLE_IN_PATH"
+            elif risk_probs[3] >= 0.55 or stop_prob >= 0.65:
+                reason = "STOP_SIGN"
+
+        # Gentle anti-inertia launch only when V5 perception + System 2 are strictly CLEAR
+        if reason == "CLEAR" and stop_prob < 0.45 and float(np.max(risk_probs)) < 0.55 and ego_speed < 1.2 and float(wps[-1, 0]) > 2.5:
+            throttle = max(throttle, 0.38)
+            brake = 0.0
+            tgt_speed = max(tgt_speed, 3.5)
+
+        nav_lbl = NAV_VOCAB[int(nav_id.item())]
+        explanation = V5SceneGroundingHead.build_grounded_explanation(
+            tl_state=tl_state,
+            tl_dist_m=tl_dist_m,
+            sign_state=sign_state,
+            sign_dist_m=sign_dist_m,
+            bev_probs=bev_probs,
+            risk_probs=risk_probs,
+            nav_label=nav_lbl,
+            stop_prob=stop_prob,
+            target_speed_mps=tgt_speed,
+        )
+
+        ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "waypoints": wps,
+            "target_speed": tgt_speed,
+            "stop_prob": stop_prob,
+            "safety_reason": reason,
+            "min_hazard_dist_m": min_haz,
+            "steer": steer,
+            "throttle": throttle,
+            "brake": brake,
+            "vector_tokens": self._last_uve_feats,
+            "perception_ms": 0.0,
+            "policy_pid_ms": ms,
+            "risk_probs": risk_probs,
+            "bev_semantic_probs": bev_probs,
+            "tl_probs": tl_probs,
+            "tl_state": tl_state,
+            "tl_conf": tl_conf,
+            "tl_dist_m": tl_dist_m,
+            "sign_probs": sign_probs,
+            "sign_state": sign_state,
+            "sign_conf": sign_conf,
+            "sign_dist_m": sign_dist_m,
+            "tl_hm": tl_hm,
+            "ped_hm": ped_hm,
+            "cam_saliency": cam_sal_np,
+            "explanation": explanation,
+            "hazard_probs": risk_probs[:2],
+        }
+
+    @torch.no_grad()
     def generate_reality_view(
         self,
         rgb_6cam: np.ndarray,
@@ -371,37 +569,42 @@ class AutonomousDrivingEngine:
         h, w = rgb_6cam.shape[1], rgb_6cam.shape[2]
 
         if self.has_trained_sana and self.sana_rv is not None:
-            in_dtype = torch.float16 if self.use_fp16 else torch.float32
-            if self._last_uve_feats is not None:
-                uve_tok = self._last_uve_feats
+            if self._sana_frame_buf:
+                base_orb = self._sana_frame_buf.pop(0)
             else:
-                imgs = (torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device).float() / 255.0).to(in_dtype)
-                feats = self.backbone(imgs)
-                b_f, n_cam_f, d_f, hf, wf = feats.shape
-                pooled_u = F.adaptive_avg_pool2d(feats.reshape(b_f * n_cam_f, d_f, hf, wf), (4, 6))
-                uve_tok = pooled_u.flatten(2).transpose(1, 2).reshape(b_f, n_cam_f * 24, d_f)
-            kin = torch.tensor(
-                [[target_speed / 30.0, steer, 0.0, 0.0, 0.0, 0.0]],
-                device=self.device,
-                dtype=uve_tok.dtype,
-            ).unsqueeze(1)
-            cam_pose = torch.tensor(
-                [[np.sin(theta_rad), np.cos(theta_rad), radius / 25.0, pitch_deg / 90.0]],
-                device=self.device,
-                dtype=uve_tok.dtype,
-            )
-            with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16):
-                s_out = self.sana_rv.sample_chunk(
-                    uve_tokens=uve_tok,
-                    kinematics=kin,
-                    prev_latent=self._sana_last_latent,
-                    cam_pose=cam_pose,
-                    kv_cache=self._sana_kv_cache,
-                    num_steps=2,
+                in_dtype = torch.float16 if self.use_fp16 else torch.float32
+                if self._last_uve_feats is not None:
+                    uve_tok = self._last_uve_feats
+                else:
+                    imgs = (torch.from_numpy(rgb_6cam).permute(0, 3, 1, 2).unsqueeze(0).to(self.device).float() / 255.0).to(in_dtype)
+                    feats = self.backbone(imgs)
+                    b_f, n_cam_f, d_f, hf, wf = feats.shape
+                    pooled_u = F.adaptive_avg_pool2d(feats.reshape(b_f * n_cam_f, d_f, hf, wf), (4, 6))
+                    uve_tok = pooled_u.flatten(2).transpose(1, 2).reshape(b_f, n_cam_f * 24, d_f)
+                f_chunk = max(1, int(getattr(self.sana_rv, "chunk_frames", 6)))
+                kin = (
+                    torch.tensor(
+                        [[target_speed / 30.0, steer, 0.0, 0.0, 0.0, 0.0]],
+                        device=self.device,
+                        dtype=uve_tok.dtype,
+                    )
+                    .unsqueeze(1)
+                    .expand(1, f_chunk, 6)
                 )
-            self._sana_last_latent = s_out["last_latent"]
-            self._sana_kv_cache = s_out["kv_cache"]
-            base_orb = (s_out["frames"][0, :, 0].permute(1, 2, 0).float().clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+                with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16):
+                    s_out = self.sana_rv.sample_chunk(
+                        uve_tokens=uve_tok,
+                        kinematics=kin,
+                        prev_latent=self._sana_last_latent,
+                        cam_pose=None,
+                        kv_cache=self._sana_kv_cache,
+                        num_steps=2,
+                    )
+                self._sana_last_latent = s_out["last_latent"]
+                self._sana_kv_cache = s_out["kv_cache"]
+                chunk_np = (s_out["frames"][0].permute(1, 2, 3, 0).float().clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+                self._sana_frame_buf = [chunk_np[i] for i in range(chunk_np.shape[0])]
+                base_orb = self._sana_frame_buf.pop(0)
             if render_hw is not None and base_orb.shape[:2] != (int(render_hw[0]), int(render_hw[1])):
                 base_orb = cv2.resize(base_orb, (int(render_hw[1]), int(render_hw[0])), interpolation=cv2.INTER_CUBIC)
             mode = "sana_sf"

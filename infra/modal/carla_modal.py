@@ -664,3 +664,76 @@ def collect_v5_parallel(
     results = list(collect_v5_chunk.starmap(ranges, return_exceptions=True))
     return [r if isinstance(r, dict) else {"error": repr(r)} for r in results]
 
+
+v5_eval_image = (
+    modal.Image.from_registry("carlasim/carla:1.0", add_python="3.10")
+    .apt_install("libvulkan1", "mesa-vulkan-drivers", "vulkan-tools", "libomp5", "libgl1", "libglib2.0-0", "ffmpeg")
+    .pip_install(
+        "torch==2.6.0+cu124",
+        "torchvision==0.21.0+cu124",
+        extra_index_url="https://download.pytorch.org/whl/cu124",
+    )
+    .pip_install(
+        "filelock>=3.16.0",
+        "numpy>=1.26,<2.0",
+        "pyyaml",
+        "pillow",
+        "opencv-python-headless",
+        "einops",
+        "timm",
+        "diffusers",
+        "transformers",
+        "accelerate",
+        "peft",
+        "safetensors",
+        "scipy",
+    )
+    .run_commands(
+        "pip install --no-cache-dir /workspace/PythonAPI/carla/dist/*cp310*.whl || pip install --no-cache-dir /workspace/PythonAPI/carla/dist/*.whl",
+    )
+    .env(
+        {
+            "NVIDIA_VISIBLE_DEVICES": "all",
+            "NVIDIA_DRIVER_CAPABILITIES": "all",
+            "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        }
+    )
+    .add_local_dir(
+        ".",
+        remote_path="/root/project",
+        ignore=["outputs/**", "checkpoints/**", ".git/**", ".venv/**", "__pycache__/**", "*.tar*", "*.pt", "wandb/**"],
+    )
+)
+
+
+@app.function(
+    image=v5_eval_image,
+    gpu=["L40S", "A100", "A10G"],
+    cpu=10,
+    memory=32768,
+    volumes={"/checkpoints": ckpt_vol},
+    timeout=60 * 90,
+)
+def run_v5_eval_and_reel() -> dict:
+    """Run V2 VLA + SANA-SF closed-loop CARLA 1.0 driving & render Showcase + 2m30s Navigation Reel."""
+    import sys
+
+    sys.path.insert(0, "/root/project")
+    os.chdir("/root/project")
+    from eval.carla_v5_reel import generate_v5_videos
+    from sim.carla_env import CarlaServerProcess
+
+    pol_ckpt = Path("/checkpoints/driving_policy_v5/policy_vla_v5_best.pt")
+    if not pol_ckpt.is_file():
+        pol_ckpt = Path("/checkpoints/driving_policy_v2/policy_vla_v2_best.pt")
+    rv_ckpt = Path("/checkpoints/reality_view_v5/reality_view_sana_sf_best.pt")
+    if not rv_ckpt.is_file():
+        rv_ckpt = Path("/checkpoints/reality_view_v2/reality_view_sana_sf_best.pt")
+    if not pol_ckpt.is_file() or not rv_ckpt.is_file():
+        raise FileNotFoundError(f"Missing V5/V2 checkpoints: pol={pol_ckpt.exists()} rv={rv_ckpt.exists()}")
+
+    with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
+        res = generate_v5_videos(pol_ckpt, rv_ckpt, output_dir="/checkpoints/v5_eval_reel")
+    ckpt_vol.commit()
+    return res
+

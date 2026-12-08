@@ -1,4 +1,4 @@
-"""Unified RunPod Launcher for FSD-v15 V5: Data Collection (UE 5.8) & Modular Training (Reality View / Policy V2)."""
+"""Unified RunPod Launcher for FSD-v15 V5: Data Collection (UE 5.8) & Modular Training (Reality View V5 / Policy V5)."""
 
 from __future__ import annotations
 
@@ -244,9 +244,16 @@ def build_remote_command(
         )
         pre_sync = (
             f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
-            f"(modal volume get {modal_ckpt_vol} /reality_view_v2 /workspace/checkpoints/ --force || true) && "
+            f"mkdir -p /workspace/checkpoints/driving_policy_v5 && "
+            f"modal volume get {modal_ckpt_vol} /driving_policy_v5/shared_uve_best.pt /workspace/checkpoints/driving_policy_v5/ --force && "
+            f"(modal volume get {modal_ckpt_vol} /reality_view_v5 /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
+        )
+        uve_arg = (
+            " --uve-ckpt /workspace/checkpoints/driving_policy_v5/shared_uve_best.pt"
+            if modal_sync
+            else " --allow-untrained-uve"
         )
         modal_args = (
             f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 1 --resume"
@@ -254,15 +261,15 @@ def build_remote_command(
             else ""
         )
         post_sync = (
-            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_v2 /reality_view_v2 --force"
+            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_v5 /reality_view_v5 --force"
             if modal_sync
             else ""
         )
         run_step = (
-            f"{pre_sync}python3 -u -m training.reality_view.train_sana_self_forcing --config configs/train_reality_sana.yaml --require-cuda"
-            f"{modal_args}{post_sync}"
+            f"{pre_sync}python3 -u -m training.reality_view.train_sana_self_forcing --config configs/train_reality_v5_sana.yaml --require-cuda"
+            f"{uve_arg}{modal_args}{post_sync}"
         )
-        log_file = "/workspace/train_reality_v2.log"
+        log_file = "/workspace/train_reality_v5.log"
     elif mode == "train_policy":
         install = (
             "pip uninstall -y -q nvidia-cudnn-cu13 nvidia-cublas nvidia-cuda-runtime nvidia-cuda-nvrtc nvidia-cufft nvidia-curand nvidia-cusolver nvidia-cusparse nvidia-nvjitlink nvidia-nccl-cu13 nvidia-cusparselt-cu13 >/dev/null 2>&1 || true && "
@@ -274,7 +281,7 @@ def build_remote_command(
         )
         pre_sync = (
             f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
-            f"(modal volume get {modal_ckpt_vol} /driving_policy_v2 /workspace/checkpoints/ --force || true) && "
+            f"(modal volume get {modal_ckpt_vol} /driving_policy_v5 /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
         )
@@ -284,15 +291,15 @@ def build_remote_command(
             else ""
         )
         post_sync = (
-            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/driving_policy_v2 /driving_policy_v2 --force"
+            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/driving_policy_v5 /driving_policy_v5 --force"
             if modal_sync
             else ""
         )
         run_step = (
-            f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v2 --config configs/train_policy_v2_vla.yaml --require-cuda"
+            f"{pre_sync}python3 -u -m training.driving_policy.train_vla_v5 --config configs/train_policy_v5_vla.yaml --require-cuda"
             f"{modal_args}{post_sync}"
         )
-        log_file = "/workspace/train_policy_v2.log"
+        log_file = "/workspace/train_policy_v5.log"
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 

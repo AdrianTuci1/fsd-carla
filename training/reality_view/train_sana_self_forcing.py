@@ -17,7 +17,7 @@ import torch.nn.functional as F
 import yaml
 from torch.utils.data import DataLoader, Dataset
 
-from models.common.geometry import relative_pose_se3
+from models.common.geometry import compute_static_camera_rays, load_sensor_rig, relative_pose_se3
 from models.common.uve_backbone import UniversalVisionEncoder
 from models.reality_view.sana_self_forcing import SanaSelfForcingRealityView
 from training.finetune_ue58_perception import _decode_jpg_rgb
@@ -108,17 +108,76 @@ def _encode_uve_tokens(
     rgb_seq: torch.Tensor,
     chunk_frames: int,
     num_chunks: int,
+    ray_proj: torch.nn.Linear | None = None,
+    cam_emb: torch.Tensor | None = None,
+    cam_rays: torch.Tensor | None = None,
+    pool_hw: tuple[int, int] = (4, 6),
 ) -> torch.Tensor:
-    """Fork pooled multi-cam UVE tokens once per chunk [B, num_chunks, 6*24, D]."""
+    """Fork pooled multi-cam + 3D-ray UVE tokens matching DualSystemVLAPolicy.extract_uve_tokens."""
     b, f_tot, n_cam, c, h, w = rgb_seq.shape
+    ph, pw = int(pool_hw[0]), int(pool_hw[1])
     chunks = []
     with torch.no_grad():
+        r_emb = None
+        if cam_rays is not None and ray_proj is not None:
+            r = cam_rays.permute(0, 3, 1, 2) if cam_rays.dim() == 4 else cam_rays
+            r_p = F.adaptive_avg_pool2d(r, (ph, pw)).flatten(2).transpose(1, 2)
+            r_emb = ray_proj(r_p).unsqueeze(0)
         for ck in range(num_chunks):
             fi = min(f_tot - 1, ck * chunk_frames + chunk_frames // 2)
             feats = uve(rgb_seq[:, fi])  # [B, 6, D, Hf, Wf]
-            pooled = F.adaptive_avg_pool2d(feats.reshape(b * n_cam, feats.shape[2], feats.shape[3], feats.shape[4]), (4, 6))
-            chunks.append(pooled.flatten(2).transpose(1, 2).reshape(b, n_cam * 24, feats.shape[2]))
+            pooled = F.adaptive_avg_pool2d(
+                feats.reshape(b * n_cam, feats.shape[2], feats.shape[3], feats.shape[4]),
+                (ph, pw),
+            )
+            tok = pooled.flatten(2).transpose(1, 2).reshape(b, n_cam, ph * pw, feats.shape[2])
+            if r_emb is not None:
+                tok = tok + r_emb.to(tok.dtype)
+            if cam_emb is not None:
+                tok = tok + cam_emb[:, :n_cam].to(tok.dtype)
+            chunks.append(tok.reshape(b, n_cam * ph * pw, feats.shape[2]))
     return torch.stack(chunks, dim=1)
+
+
+@torch.inference_mode()
+def _render_val_preview_and_psnr(
+    model: SanaSelfForcingRealityView,
+    uve: UniversalVisionEncoder,
+    val_ds: UE58DroneSeqDataset,
+    device: torch.device,
+    out_path: Path,
+    drone_hw: tuple[int, int],
+    ray_proj: torch.nn.Linear | None = None,
+    cam_emb: torch.Tensor | None = None,
+    cam_rays: torch.Tensor | None = None,
+    pool_hw: tuple[int, int] = (4, 6),
+) -> float:
+    """Save GT-vs-Predicted verification PNG (top=GT, bottom=SANA-SF Pred) and return PSNR (dB)."""
+    if len(val_ds) == 0:
+        return 0.0
+    sample = val_ds[0]
+    rgb_s = sample["rgb_seq"].unsqueeze(0).to(device)
+    gt_f = sample["drone_frames"][:, : model.chunk_frames].to(device)  # [3, F, Hd, Wd]
+    kin_s = sample["kinematics"][: model.chunk_frames].unsqueeze(0).to(device)
+    u_tok = _encode_uve_tokens(
+        uve, rgb_s, model.chunk_frames, 1, ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw
+    )[:, 0]
+    lat_hw = (drone_hw[0] // 32, drone_hw[1] // 32)
+    amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
+    with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
+        out = model.sample_chunk(u_tok, kin_s, cam_pose=None, num_steps=2, latent_hw=lat_hw)
+    pred_f = out["frames"][0]  # [3, F, Hd, Wd]
+    mse = float(F.mse_loss(pred_f.float(), gt_f.float()).item())
+    psnr = 10.0 * math.log10(1.0 / max(mse, 1e-8))
+
+    fi = min(2, pred_f.shape[1] - 1)
+    gt_img = (gt_f[:, fi].permute(1, 2, 0).float().clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+    pr_img = (pred_f[:, fi].permute(1, 2, 0).float().clamp(0.0, 1.0) * 255.0).byte().cpu().numpy()
+    stacked = np.vstack([gt_img, pr_img])
+    cv2.putText(stacked, "GT DRONE CAM", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (80, 255, 130), 2)
+    cv2.putText(stacked, f"REALITY VIEW V5 (PSNR {psnr:.1f} dB)", (14, gt_img.shape[0] + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (90, 220, 255), 2)
+    cv2.imwrite(str(out_path), cv2.cvtColor(stacked, cv2.COLOR_RGB2BGR))
+    return round(psnr, 2)
 
 
 @torch.inference_mode()
@@ -219,20 +278,23 @@ def _sync_dir_to_modal(local_dir: Path, volume_name: str, remote_dir: str) -> No
 
 
 def train_sana_self_forcing(
-    config_path: str | Path = "configs/train_reality_sana.yaml",
+    config_path: str | Path = "configs/train_reality_v5_sana.yaml",
     dataset_dir: str | Path | None = None,
     out_dir: str | Path | None = None,
     uve_ckpt: str | Path | None = None,
+    sensors_yaml: str | Path = "configs/sensors.yaml",
     stub: bool = False,
+    allow_untrained_uve: bool = False,
     modal_ckpt_vol: str = "",
-    modal_sync_every_epochs: int = 2,
+    modal_sync_every_epochs: int = 1,
     resume: bool = False,
     require_cuda: bool = False,
 ) -> dict:
-    """Train Reality View V2: Stage 1 (MeanFlow Alignment) -> Stage 2 (Chunked Self-Forcing)."""
+    """Train Reality View V5: Stage 1 (MeanFlow Alignment) -> Stage 2 (Chunked Self-Forcing on Frozen Shared UVE)."""
     with open(config_path, "r", encoding="utf-8") as fp:
         cfg = yaml.safe_load(fp)
 
+    torch.manual_seed(int(cfg.get("seed", 42)))
     ds_dir = Path(dataset_dir or cfg["dataset_dir"])
     out_root = Path(out_dir or cfg["out_dir"])
     out_root.mkdir(parents=True, exist_ok=True)
@@ -261,15 +323,43 @@ def train_sana_self_forcing(
     train_loader = DataLoader(train_ds, batch_size=int(t_cfg.get("batch_size", 4)), shuffle=True, num_workers=nw, pin_memory=use_amp, drop_last=True)
     val_loader = DataLoader(val_ds, batch_size=int(t_cfg.get("batch_size", 4)), shuffle=False, num_workers=min(2, nw), pin_memory=use_amp)
 
+    if not stub and not allow_untrained_uve and not (uve_ckpt and Path(uve_ckpt).is_file()):
+        raise RuntimeError(
+            "Reality View V5 requires frozen Shared UVE weights (--uve-ckpt shared_uve_best.pt). "
+            "Train Driving Policy V5 first or pass --allow-untrained-uve for dry runs."
+        )
+
+    uve_dim = int(m_cfg.get("uve_dim", 256))
     uve = UniversalVisionEncoder(
         name=str(m_cfg.get("uve_backbone_name", "convnext_tiny")),
-        out_dim=int(m_cfg.get("uve_dim", 256)),
+        out_dim=uve_dim,
         pretrained=use_amp and not stub,
         freeze_backbone=True,
     ).to(device).eval()
+    ray_proj: torch.nn.Linear | None = None
+    cam_emb: torch.Tensor | None = None
+    pool_hw = (4, 6)
+    cam_rays: torch.Tensor | None = None
+    shared_uve_state: dict | None = None
+
     if uve_ckpt and Path(uve_ckpt).is_file():
-        ub = torch.load(uve_ckpt, map_location=device, weights_only=True)
+        ub = torch.load(uve_ckpt, map_location=device, weights_only=False)
         uve.load_state_dict(ub.get("uve", ub), strict=False)
+        if "ray_proj" in ub:
+            ray_proj = torch.nn.Linear(6, uve_dim).to(device).eval()
+            ray_proj.load_state_dict(ub["ray_proj"])
+        if "cam_emb" in ub:
+            cam_emb = ub["cam_emb"].to(device)
+        pool_hw = tuple(int(x) for x in ub.get("pool_hw", [4, 6]))  # type: ignore[assignment]
+        calibs, _ = load_sensor_rig(sensors_yaml, preset="bench2drive_6cam")
+        cam_rays = compute_static_camera_rays(calibs, 18, 32).to(device)
+        shared_uve_state = {
+            "uve": uve.state_dict(),
+            "ray_proj": ray_proj.state_dict() if ray_proj is not None else None,
+            "cam_emb": cam_emb.detach().cpu() if cam_emb is not None else None,
+            "pool_hw": list(pool_hw),
+        }
+        print(f"[SANA-SF V5] Loaded frozen Shared UVE from {uve_ckpt} (ray_proj={ray_proj is not None})", flush=True)
 
     model = SanaSelfForcingRealityView(
         sana_model_id=str(m_cfg.get("sana_model_id", "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers")),
@@ -365,7 +455,10 @@ def train_sana_self_forcing(
                 rgb_seq = batch["rgb_seq"].to(device, non_blocking=True)
                 drone_f = batch["drone_frames"].to(device, non_blocking=True)
                 kins = batch["kinematics"].to(device, non_blocking=True)
-                u_toks = _encode_uve_tokens(uve, rgb_seq, chunk_f, 2 if use_sf else 1)
+                u_toks = _encode_uve_tokens(
+                    uve, rgb_seq, chunk_f, 2 if use_sf else 1,
+                    ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw,
+                )
 
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
@@ -418,7 +511,7 @@ def train_sana_self_forcing(
                     )
                     (out_root / "sana_sf_metrics.json").write_text(json.dumps({"best_loss": best_loss, "history": history}, indent=2), encoding="utf-8")
                     if modal_ckpt_vol:
-                        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
+                        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v5")
                     if stop_state["requested"] or Path("/workspace/STOP_AND_SYNC").exists():
                         print(f"[SANA-SF] Graceful stop complete at {stage_name} ep={ep} step={steps}.", flush=True)
                         return {"best_loss": best_loss, "ckpt": str(ckpt_path), "history": history}
@@ -433,7 +526,10 @@ def train_sana_self_forcing(
                     rgb_v = vbatch["rgb_seq"].to(device, non_blocking=True)
                     drone_v = vbatch["drone_frames"].to(device, non_blocking=True)
                     kins_v = vbatch["kinematics"].to(device, non_blocking=True)
-                    u_v = _encode_uve_tokens(uve, rgb_v, chunk_f, 2 if use_sf else 1)
+                    u_v = _encode_uve_tokens(
+                        uve, rgb_v, chunk_f, 2 if use_sf else 1,
+                        ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw,
+                    )
                     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                         if use_sf:
                             vl, _ = model.compute_self_forcing_loss(
@@ -446,6 +542,11 @@ def train_sana_self_forcing(
                     val_l += float(vl.item())
                     val_steps += 1
 
+            psnr_db = _render_val_preview_and_psnr(
+                model, uve, val_ds, device,
+                out_root / f"val_preview_{stage_name}_ep{ep}.png",
+                drone_hw, ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw,
+            )
             mean_l = tot_l / max(1, steps)
             mean_val = val_l / max(1, val_steps) if val_steps > 0 else mean_l
             row = {
@@ -453,21 +554,26 @@ def train_sana_self_forcing(
                 "epoch": ep,
                 "train_loss": round(mean_l, 4),
                 "val_loss": round(mean_val, 4),
+                "val_psnr_db": psnr_db,
                 "sec": round(time.perf_counter() - t0, 1),
             }
             history.append(row)
-            print(f"[SANA-SF {stage_name} Ep {ep}/{epochs}] {row}", flush=True)
+            print(f"[SANA-SF V5 {stage_name} Ep {ep}/{epochs}] {row}", flush=True)
             if wb_proj:
                 import wandb
 
-                wandb.log({"sana_sf/train_loss": mean_l, "sana_sf/val_loss": mean_val, "sana_sf/epoch": ep})
+                wandb.log({"sana_sf/train_loss": mean_l, "sana_sf/val_loss": mean_val, "sana_sf/val_psnr_db": psnr_db, "sana_sf/epoch": ep})
 
             if math.isfinite(mean_val) and mean_val <= best_loss:
                 best_loss = mean_val
-                torch.save({"model": model.state_dict(), "config": {**m_cfg, "stub": stub}, "metrics": row}, ckpt_path)
+                torch.save(
+                    {"model": model.state_dict(), "shared_uve_state": shared_uve_state, "config": {**m_cfg, "stub": stub}, "metrics": row},
+                    ckpt_path,
+                )
             torch.save(
                 {
                     "model": model.state_dict(),
+                    "shared_uve_state": shared_uve_state,
                     "config": {**m_cfg, "stub": stub},
                     "best_loss": best_loss,
                     "stage_idx": stage_idx,
@@ -479,26 +585,27 @@ def train_sana_self_forcing(
             (out_root / "sana_sf_metrics.json").write_text(json.dumps({"best_loss": best_loss, "history": history}, indent=2), encoding="utf-8")
 
             if modal_ckpt_vol and modal_sync_every_epochs > 0 and (ep % modal_sync_every_epochs == 0 or ep == epochs):
-                _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
+                _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v5")
 
     bench = benchmark_and_render_sana(model, uve, val_ds, device, out_root, drone_hw)  # type: ignore[arg-type]
     summary = {"best_loss": best_loss, "ckpt": str(ckpt_path), "benchmark": bench, "history": history}
     (out_root / "sana_sf_metrics.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     if modal_ckpt_vol:
-        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v2")
+        _sync_dir_to_modal(out_root, modal_ckpt_vol, "/reality_view_v5")
     return summary
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Reality View V2 (SANA-Sprint Self-Forcing)")
-    parser.add_argument("--config", default="configs/train_reality_sana.yaml")
+    parser = argparse.ArgumentParser(description="Train Reality View V5 (SANA-Sprint Self-Forcing on Shared UVE)")
+    parser.add_argument("--config", default="configs/train_reality_v5_sana.yaml")
     parser.add_argument("--dataset-dir", default="")
     parser.add_argument("--out-dir", default="")
     parser.add_argument("--uve-ckpt", default="")
     parser.add_argument("--modal-ckpt-vol", default="")
-    parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
+    parser.add_argument("--modal-sync-every-epochs", type=int, default=1)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--require-cuda", action="store_true")
+    parser.add_argument("--allow-untrained-uve", action="store_true")
     parser.add_argument("--stub", action="store_true")
     args = parser.parse_args()
     res = train_sana_self_forcing(
@@ -507,6 +614,7 @@ def main() -> None:
         out_dir=args.out_dir or None,
         uve_ckpt=args.uve_ckpt or None,
         stub=args.stub,
+        allow_untrained_uve=args.allow_untrained_uve,
         modal_ckpt_vol=args.modal_ckpt_vol,
         modal_sync_every_epochs=args.modal_sync_every_epochs,
         resume=args.resume,

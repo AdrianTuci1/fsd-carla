@@ -1,0 +1,30 @@
+# Driving Policy V5 (FSD v15 Dual-System VLA + Native Scene Grounding on Shared UVE) RunPod Config
+seed: 42
+dataset_dir: /workspace/datasets/ue58_v5_dataset
+out_dir: /workspace/checkpoints/driving_policy_v5
+
+model:
+  backbone_name: convnext_tiny
+  pretrained_backbone: true
+  uve_dim: 256
+  vlm_model_id: Qwen/Qwen2.5-3B-Instruct
+  expert_preset: prod_40m
+  num_intent_tokens: 16
+  num_waypoints: 16
+  lora_r: 32
+  lora_alpha: 64
+  pool_hw: [4, 6]
+  enable_scene_grounding: true
+
+training:
+  epochs: 8
+  batch_size: 16
+  grad_accum_steps: 2
+  lr: 2.0e-4
+  backbone_lr_scale: 0.2
+  weight_decay: 1.0e-2
+  num_workers: 6
+  frame_stride: 2
+  precision: bf16
+  grad_clip_norm: 1.0
+  wandb_project: fsd-carla

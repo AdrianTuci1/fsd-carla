@@ -785,7 +785,11 @@ class CarlaClosedLoopEnv:
         self._cleanup_actors()
         if town is not None and town != self.town:
             avail = list(self.client.get_available_maps())
-            matched = next((m for m in avail if m.endswith(town) or town.lower() in m.lower()), None)
+            base_town = town.removesuffix("_Opt").lower()
+            matched = next(
+                (m for m in avail if m.endswith(town) or town.lower() in m.lower() or base_town in m.lower()),
+                None,
+            )
             if matched:
                 self.town = town
                 self.world = self.client.load_world(matched)

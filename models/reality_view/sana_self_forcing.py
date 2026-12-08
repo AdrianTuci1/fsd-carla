@@ -375,7 +375,8 @@ class SanaSelfForcingRealityView(nn.Module):
             if self.sana_has_guidance:
                 sana_kwargs["guidance"] = torch.full((b * f,), 4.5, device=z_noisy.device, dtype=sana_dtype)
             v_sana = self.pretrained_sana(**sana_kwargs)[0].to(z_noisy.dtype)
-            v_base = v_sana.reshape(b, f, c, hl, wl).permute(0, 2, 1, 3, 4)
+            # Diffusers flow matching uses (z0 - z1); negate to align with Rectified Flow (z1 - z0)
+            v_base = -v_sana.reshape(b, f, c, hl, wl).permute(0, 2, 1, 3, 4)
 
         # 2. Spatio-temporal warm-start + KV-Cache DiT refinement with 2D spatial + 1D temporal pos embeddings
         z_cat = torch.cat([z_noisy, anchor], dim=1).permute(0, 2, 1, 3, 4).reshape(b * f, c * 2, hl, wl)
