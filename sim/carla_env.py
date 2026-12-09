@@ -695,7 +695,11 @@ class CarlaClosedLoopEnv:
                 self._sensors.append(dcam)
 
         if self.enable_drone_cam:
-            dx, dy, dz, dpitch, dfov = self.drone_cam_pose
+            if len(self.drone_cam_pose) >= 6:
+                dx, dy, dz, dpitch, dfov, dyaw = self.drone_cam_pose[:6]
+            else:
+                dx, dy, dz, dpitch, dfov = self.drone_cam_pose[:5]
+                dyaw = 0.0
             dr_bp = bp_lib.find("sensor.camera.rgb")
             dr_bp.set_attribute("image_size_x", str(self.drone_cam_hw[1]))
             dr_bp.set_attribute("image_size_y", str(self.drone_cam_hw[0]))
@@ -703,7 +707,7 @@ class CarlaClosedLoopEnv:
             dr_bp.set_attribute("sensor_tick", str(self.fixed_delta_s))
             dr_tf = self.carla.Transform(
                 self.carla.Location(x=dx, y=-dy, z=dz),
-                self.carla.Rotation(pitch=dpitch, yaw=0.0, roll=0.0),
+                self.carla.Rotation(pitch=dpitch, yaw=float(dyaw), roll=0.0),
             )
             dr_cam = self.world.spawn_actor(dr_bp, dr_tf, attach_to=self._ego)
             dq_rgb: queue.Queue = queue.Queue()

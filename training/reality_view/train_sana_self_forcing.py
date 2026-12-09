@@ -46,6 +46,19 @@ class UE58DroneSeqDataset(Dataset):
             n = int(blob["ego_speeds"].shape[0])
             if n < self.seq_len:
                 continue
+            dp = (
+                np.asarray(blob["drone_cam_pose"], dtype=np.float32).reshape(-1)
+                if "drone_cam_pose" in blob
+                else np.array([-14.5, 0.0, 9.0, -17.0, 84.0, 0.0], dtype=np.float32)
+            )
+            dx, dy = float(dp[0]), float(dp[1])
+            pitch_d = float(dp[3]) if len(dp) > 3 else -17.0
+            yaw_d = float(dp[5]) if len(dp) >= 6 else 0.0
+            rad_m = math.hypot(dx, dy)
+            cam_pose_4d = np.array(
+                [math.sin(math.radians(yaw_d)), math.cos(math.radians(yaw_d)), pitch_d / 45.0, rad_m / 15.0],
+                dtype=np.float32,
+            )
             self.shards.append(
                 {
                     "cam_jpgs": blob["cam_jpgs"],
@@ -57,6 +70,7 @@ class UE58DroneSeqDataset(Dataset):
                         if "expert_controls" in blob
                         else np.zeros((n, 3), dtype=np.float32)
                     ),
+                    "cam_pose": cam_pose_4d,
                 }
             )
             si = len(self.shards) - 1
@@ -100,6 +114,7 @@ class UE58DroneSeqDataset(Dataset):
             "rgb_seq": torch.stack(cams_seq, dim=0),            # [F, 6, 3, H, W]
             "drone_frames": torch.stack(drone_seq, dim=1),      # [3, F, Hd, Wd]
             "kinematics": torch.tensor(kins, dtype=torch.float32),  # [F, 6]
+            "cam_pose": torch.from_numpy(s["cam_pose"]),        # [4]
         }
 
 
@@ -151,6 +166,7 @@ def _render_val_preview_and_psnr(
     cam_emb: torch.Tensor | None = None,
     cam_rays: torch.Tensor | None = None,
     pool_hw: tuple[int, int] = (4, 6),
+    num_steps: int = 12,
 ) -> float:
     """Save GT-vs-Predicted verification PNG (top=GT, bottom=SANA-SF Pred) and return PSNR (dB)."""
     if len(val_ds) == 0:
@@ -159,13 +175,14 @@ def _render_val_preview_and_psnr(
     rgb_s = sample["rgb_seq"].unsqueeze(0).to(device)
     gt_f = sample["drone_frames"][:, : model.chunk_frames].to(device)  # [3, F, Hd, Wd]
     kin_s = sample["kinematics"][: model.chunk_frames].unsqueeze(0).to(device)
+    cp_s = sample["cam_pose"].unsqueeze(0).to(device)
     u_tok = _encode_uve_tokens(
         uve, rgb_s, model.chunk_frames, 1, ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw
     )[:, 0]
     lat_hw = (drone_hw[0] // 32, drone_hw[1] // 32)
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=device.type == "cuda"):
-        out = model.sample_chunk(u_tok, kin_s, cam_pose=None, num_steps=2, latent_hw=lat_hw)
+        out = model.sample_chunk(u_tok, kin_s, cam_pose=cp_s, num_steps=int(num_steps), latent_hw=lat_hw)
     pred_f = out["frames"][0]  # [3, F, Hd, Wd]
     mse = float(F.mse_loss(pred_f.float(), gt_f.float()).item())
     psnr = 10.0 * math.log10(1.0 / max(mse, 1e-8))

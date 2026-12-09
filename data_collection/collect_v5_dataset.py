@@ -158,8 +158,11 @@ def collect_v5_unified_dataset(
     modal_sync_every: int = 10,
     spawn_server: bool = False,
     commit_fn=None,
+    orbital_360: bool = False,
 ) -> dict:
-    """Collect unified UE 5.8 episodes (6 cams + distant drone chase-cam + VLA text/controls)."""
+    """Collect unified UE 5.8 episodes (6 cams + distant/orbital 360 drone cam + VLA text/controls)."""
+    import math
+
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     with open(config_path, "r", encoding="utf-8") as fp:
@@ -198,8 +201,11 @@ def collect_v5_unified_dataset(
     weathers = _build_weather_presets(env.carla)
     rng = np.random.default_rng(5050 + int(ep_start))
 
-    # Group 40 consecutive episodes per town (~40x5=200) so UE 5.8 only switches maps 4 times total.
-    ep_towns: list[str] = [towns[(i // 40) % len(towns)] for i in range(total_episodes)]
+    # Group consecutive episodes per town so UE 5.8 switches maps minimally.
+    span = max(1, int(total_episodes))
+    if ep_end is not None and int(ep_end) > span:
+        span = int(ep_end)
+    ep_towns: list[str] = [towns[(i // 15 if orbital_360 else i // 40) % len(towns)] for i in range(span)]
     s_idx = max(0, int(ep_start))
     e_idx = len(ep_towns) if ep_end is None else min(len(ep_towns), int(ep_end))
 
@@ -217,6 +223,18 @@ def collect_v5_unified_dataset(
                 num_shards += 1
                 ep += 1
                 continue
+
+            cur_drone_pose = drone_pose
+            if orbital_360:
+                yaw_deg = float((ep * 15.0) % 360.0)
+                rad = math.radians(yaw_deg)
+                radius_m = 11.5 + float(ep % 3) * 1.5
+                height_m = 4.5 + float(ep % 2) * 1.0
+                pitch_deg = -16.5 - float(ep % 2) * 2.5
+                dx = -radius_m * math.cos(rad)
+                dy_iso = radius_m * math.sin(rad)  # carla y = -dy_iso = -R*sin(rad) -> looks toward ego at yaw=yaw_deg
+                cur_drone_pose = (dx, dy_iso, height_m, pitch_deg, float(drone_pose[4]), yaw_deg)
+                env.drone_cam_pose = cur_drone_pose
 
             try:
                 pid.reset()
@@ -368,7 +386,7 @@ def collect_v5_unified_dataset(
                 payload = {
                     "town": np.array(town),
                     "weather_name": np.array(w_name),
-                    "drone_cam_pose": np.asarray(drone_pose, dtype=np.float32),
+                    "drone_cam_pose": np.asarray(cur_drone_pose, dtype=np.float32),
                     "cam_jpgs": np.stack(cam_jpgs, axis=0),
                     "hr_jpgs": np.array(hr_jpgs, dtype=object),
                     "depths_low": np.stack(depths_low, axis=0),

@@ -618,8 +618,9 @@ def collect_v5_chunk(
     ep_end: int,
     total_episodes: int = 200,
     steps_per_ep: int = 240,
+    orbital_360: bool = False,
 ) -> dict:
-    """Collect a parallel multi-town UE 5.8 V5 unified dataset chunk (6 cams + distant drone cam + VLA)."""
+    """Collect a parallel multi-town UE 5.8 V5 unified dataset chunk (6 cams + distant/orbital drone cam + VLA)."""
     import sys
 
     sys.path.insert(0, "/root/project")
@@ -637,6 +638,7 @@ def collect_v5_chunk(
         ep_end=ep_end,
         spawn_server=True,
         commit_fn=data_vol.commit,
+        orbital_360=orbital_360,
     )
     data_vol.commit()
     return info
@@ -657,9 +659,34 @@ def collect_v5_parallel(
     """Fan out UE 5.8 V5 dataset collection across parallel Modal workers into fsd-carla-data:/ue58_v5_dataset."""
     step = (total_episodes + num_workers - 1) // num_workers
     ranges = [
-        (i * step, min(total_episodes, (i + 1) * step), total_episodes, steps_per_ep)
+        (i * step, min(total_episodes, (i + 1) * step), total_episodes, steps_per_ep, False)
         for i in range(num_workers)
         if i * step < total_episodes
+    ]
+    results = list(collect_v5_chunk.starmap(ranges, return_exceptions=True))
+    return [r if isinstance(r, dict) else {"error": repr(r)} for r in results]
+
+
+@app.function(
+    image=carla_image,
+    cpu=1,
+    memory=1024,
+    timeout=60 * 120,
+    retries=0,
+)
+def collect_v5_orbital_parallel(
+    ep_start: int = 200,
+    num_episodes: int = 60,
+    num_workers: int = 4,
+    steps_per_ep: int = 240,
+) -> list[dict]:
+    """Fan out 60 orbital 360-degree drone-cam episodes (ep_200..ep_259) across 4 Modal CARLA workers."""
+    ep_end_all = ep_start + num_episodes
+    step = (num_episodes + num_workers - 1) // num_workers
+    ranges = [
+        (ep_start + i * step, min(ep_end_all, ep_start + (i + 1) * step), ep_end_all, steps_per_ep, True)
+        for i in range(num_workers)
+        if ep_start + i * step < ep_end_all
     ]
     results = list(collect_v5_chunk.starmap(ranges, return_exceptions=True))
     return [r if isinstance(r, dict) else {"error": repr(r)} for r in results]

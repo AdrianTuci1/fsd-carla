@@ -5,7 +5,7 @@ out_dir: /workspace/checkpoints/reality_view_v5
 latent_cache_dir: /workspace/datasets/ue58_v5_sana_latents
 
 model:
-  sana_model_id: Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers
+  sana_model_id: Efficient-Large-Model/Sana_600M_512px_diffusers
   latent_channels: 32
   uve_dim: 256
   uve_backbone_name: convnext_tiny
@@ -16,7 +16,7 @@ model:
   max_cache_frames: 12
   drone_hw: [448, 768]
   warm_start_sigma: 0.35
-  num_sample_steps: 2
+  num_sample_steps: 12
 
 training:
   stage1_epochs: 4
