@@ -261,10 +261,10 @@ def build_remote_command(
             "python3 -c \"import torch, diffusers, transformers; assert torch.cuda.is_available(); _=torch.nn.Conv2d(3,8,3).cuda()(torch.randn(1,3,16,16,device='cuda'))\""
         )
         pre_sync = (
-            f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 190 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
+            f"if [ \"$(ls /workspace/datasets/ue58_v5_dataset/*.npz 2>/dev/null | wc -l)\" -lt 255 ]; then modal volume get {modal_data_vol} {clean_ds_path} /workspace/datasets/ --force; fi && "
             f"mkdir -p /workspace/checkpoints/driving_policy_v5_hd && "
             f"modal volume get {modal_ckpt_vol} /driving_policy_v5_hd/shared_uve_best.pt /workspace/checkpoints/driving_policy_v5_hd/ --force && "
-            f"(modal volume get {modal_ckpt_vol} /reality_view_v5 /workspace/checkpoints/ --force || true) && "
+            f"(modal volume get {modal_ckpt_vol} /reality_view_v5_flow /workspace/checkpoints/ --force || true) && "
             if modal_sync
             else ""
         )
@@ -274,12 +274,12 @@ def build_remote_command(
             else " --allow-untrained-uve"
         )
         modal_args = (
-            f" --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 1 --resume"
+            f" --out-dir /workspace/checkpoints/reality_view_v5_flow --modal-ckpt-vol {modal_ckpt_vol} --modal-sync-every-epochs 1 --resume"
             if modal_sync
             else ""
         )
         post_sync = (
-            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_v5 /reality_view_v5 --force"
+            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_v5_flow /reality_view_v5_flow --force"
             if modal_sync
             else ""
         )

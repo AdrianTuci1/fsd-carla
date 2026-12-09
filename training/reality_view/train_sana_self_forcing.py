@@ -472,6 +472,7 @@ def train_sana_self_forcing(
                 rgb_seq = batch["rgb_seq"].to(device, non_blocking=True)
                 drone_f = batch["drone_frames"].to(device, non_blocking=True)
                 kins = batch["kinematics"].to(device, non_blocking=True)
+                cpose = batch["cam_pose"].to(device, non_blocking=True)
                 u_toks = _encode_uve_tokens(
                     uve, rgb_seq, chunk_f, 2 if use_sf else 1,
                     ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw,
@@ -482,12 +483,13 @@ def train_sana_self_forcing(
                     if use_sf:
                         loss, stats = model.compute_self_forcing_loss(
                             drone_f, u_toks, kins, chunk_frames=chunk_f, num_chunks=2,
-                            num_steps=int(m_cfg.get("num_sample_steps", 2)),
+                            num_steps=min(4, int(m_cfg.get("num_sample_steps", 4))),
                             warm_start_sigma=float(m_cfg.get("warm_start_sigma", 0.35)),
+                            cam_pose=cpose,
                         )
                     else:
                         loss, stats = model.compute_meanflow_loss(
-                            drone_f[:, :, :chunk_f], u_toks[:, 0], kins[:, :chunk_f]
+                            drone_f[:, :, :chunk_f], u_toks[:, 0], kins[:, :chunk_f], cam_pose=cpose
                         )
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Non-finite loss in {stage_name} ep={ep} step={steps + 1}: {stats}")
@@ -543,6 +545,7 @@ def train_sana_self_forcing(
                     rgb_v = vbatch["rgb_seq"].to(device, non_blocking=True)
                     drone_v = vbatch["drone_frames"].to(device, non_blocking=True)
                     kins_v = vbatch["kinematics"].to(device, non_blocking=True)
+                    cpose_v = vbatch["cam_pose"].to(device, non_blocking=True)
                     u_v = _encode_uve_tokens(
                         uve, rgb_v, chunk_f, 2 if use_sf else 1,
                         ray_proj=ray_proj, cam_emb=cam_emb, cam_rays=cam_rays, pool_hw=pool_hw,
@@ -551,11 +554,14 @@ def train_sana_self_forcing(
                         if use_sf:
                             vl, _ = model.compute_self_forcing_loss(
                                 drone_v, u_v, kins_v, chunk_frames=chunk_f, num_chunks=2,
-                                num_steps=int(m_cfg.get("num_sample_steps", 2)),
+                                num_steps=min(4, int(m_cfg.get("num_sample_steps", 4))),
                                 warm_start_sigma=float(m_cfg.get("warm_start_sigma", 0.35)),
+                                cam_pose=cpose_v,
                             )
                         else:
-                            vl, _ = model.compute_meanflow_loss(drone_v[:, :, :chunk_f], u_v[:, 0], kins_v[:, :chunk_f])
+                            vl, _ = model.compute_meanflow_loss(
+                                drone_v[:, :, :chunk_f], u_v[:, 0], kins_v[:, :chunk_f], cam_pose=cpose_v
+                            )
                     val_l += float(vl.item())
                     val_steps += 1
 
