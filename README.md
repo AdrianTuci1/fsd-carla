@@ -226,7 +226,8 @@ make test
 | **SANA-Sprint 0.6B** *(stopped Ep 1)* | `Sana_Sprint_0.6B` + frozen UVE | `600M` (~4+ GB) | RTX A6000 | `10.75 dB` | Noisy/broken (`SCMScheduler` TrigFlow mismatch) | — |
 | **SANA-600M 512px** *(stopped Ep 1)* | `Sana_600M_512px` Flow + 360° orbital | `600M` (~4+ GB) | RTX A6000 | `6.94 dB` | Dark speckles (`4×6` UVE tokens lack spatial texture) | — |
 | **FF3D View Synth** *(stopped Ep 1)* | Pure-neural 3D Cross-Attn Transformer | `24.1M` (< 1 GB) | RTX A6000 | `11.30 dB` *(daytime)* | Flat grey blur (nighttime val frames inflated mean to 21.3 dB) | — |
-| **GeoFlowRealityView** *(8/8 ep completed)* | **3D Projection + 4-step 3D-Bridge Rectified Flow** | **`15.1M` (< 1 GB FP16, 35–50 FPS)** | RTX A6000 (`$0.69/h`, `~63m`, **`$0.75`**) | **`17.59 dB`** *(up to `22.0 dB`)* | **Full-color 3D rotatable scenes**, ego-car hallucination, crosswalks/lanes/cars/buildings | `reality_view_geoflow` |
+| **GeoFlowRealityView V5.0** *(8/8 ep completed)* | 3D Projection (`72×128`) + 4-step 3D-Bridge Flow | `15.1M` (< 1 GB FP16, 35–50 FPS) | RTX A6000 (`$0.69/h`, `~63m`, `$0.75`) | `17.59 dB` *(up to `22.0 dB`)* | Full-color 3D rotatable, soft L1 texture, orbital center blob | `reality_view_geoflow` |
+| **GeoFlow V5.1 Sharp** *(best Ep 4 saved)* | **2× HD 3D Proj + Temporal Under-Car Ground + `ego_mask` + VGG Perceptual Loss** | **`33.0M` (~1.2 GB FP16, 25–35 FPS)** | RTX A6000 (`$0.69/h`, `~3.2h`, `~$2.30`) | **`16.43 dB`** *(10-scene mean w/ ego car removed, up to `19.3 dB`)* | **Crisp lane markings/arrows/crosswalks, continuous road under car (Three.js-ready), zero flicker** | `reality_view_geoflow_v51` |
 
 ### Key Root Causes & Fixes Discovered During V5 Iteration
 1. **Scratch Compact System 2 (`14.4M`) outperformed Qwen2.5-3B LoRA (`3.18B`)** on 200 CARLA episodes: lower `val_loss` (`1.101` vs `1.188`), **2.4× faster per epoch**, **~3× faster inference (35–45 FPS)**, and ~0.35 GB VRAM (FP16).
