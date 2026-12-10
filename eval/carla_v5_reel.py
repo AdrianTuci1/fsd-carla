@@ -150,12 +150,12 @@ def _draw_vector_and_scene_panel(
 
     bev_car_calib = orbital_camera_calibration(
         theta_rad=0.0,
-        radius=20.0,
-        pitch_deg=-72.0,
+        radius=23.0,
+        pitch_deg=-74.0,
         fov_deg=52.0,
         width=panel_w,
         height=panel_h,
-        target=(5.5, 0.0, 0.0),
+        target=(9.0, 0.0, 0.0),
     )
     panel = OverlayRenderer(width=panel_w, height=panel_h).render_ego_car_3d(
         panel, bev_car_calib, steer=steer, brake=0.0
@@ -337,8 +337,6 @@ def generate_v5_videos(
         ("Town15", 3, 18, 8, 2, "Sunset Highway & Oncoming Lanes"),
         ("Town10HD", 4, 24, 14, 0, "Downtown Multi-Lane & Crosswalks"),
         ("Town15", 5, 20, 10, 3, "Wet Pavement & Junction Navigation"),
-        ("Town10HD", 6, 22, 12, 0, "City Grid & Traffic Lights"),
-        ("Town15", 7, 18, 8, 1, "Suburban Boulevard & Turns"),
     ]
 
     showcase_raw = out_dir / "_v5_showcase_raw.mp4"
@@ -354,7 +352,7 @@ def generate_v5_videos(
         enable_drone_cam=(not use_geoflow and sana_ckpt is None),
     )
     total_showcase_frames = 720
-    total_reel_frames = 1500
+    total_reel_frames = 1260
     s_written = 0
     r_written = 0
     summary_routes = []
@@ -367,14 +365,14 @@ def generate_v5_videos(
                 num_vehicles=n_veh,
                 num_pedestrians=n_ped,
                 weather_idx=w_idx,
-                max_steps=320,
+                max_steps=230,
             )
             engine.reset()
             speed_hist: list[float] = []
             # Distance-spaced history buffer for clean under-car road even when stopped at red lights
             gf_hist: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             last_hist_xy: np.ndarray | None = None
-            max_steps = 280
+            max_steps = 210
             ep_dist = 0.0
             ep_col = 0
             for step_i in range(max_steps):
