@@ -89,6 +89,7 @@ def _draw_vector_and_scene_panel(
     target_speed_mps: float,
     steer: float,
     bev_semantic_probs: np.ndarray | None = None,
+    brake: float = 0.0,
 ) -> np.ndarray:
     """Draw V5 Native Scene Grounding (lanes, vehicles, peds, road, workzone) + Vector Trajectory XAI."""
     panel = np.full((panel_h, panel_w, 3), 18, dtype=np.uint8)
@@ -99,16 +100,20 @@ def _draw_vector_and_scene_panel(
     )
     cv2.putText(panel, title, (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (230, 238, 250), 2)
 
-    cx = panel_w // 2
-    cy = int(panel_h * 0.72)
-    scale_x = (panel_h * 0.62) / 42.0
-    scale_y = (panel_w * 0.44) / 18.0
+    base_y = panel_h - 20
+    top_y = int(panel_h * 0.79)
+    map_top, map_bot = 42, top_y - 6
+    map_left, map_right = 24, panel_w - 24
+    mw, mh = max(1, map_right - map_left), max(1, map_bot - map_top)
+
+    # Exact 1-to-1 alignment with BEV_X_RANGE=(-16, 48) [64m] and BEV_Y_RANGE=(-24, 24) [48m]
+    scale_x = mh / 64.0
+    scale_y = mw / 48.0
+    cx = (map_left + map_right) // 2
+    cy = int(round(map_top + 48.0 * scale_x))
 
     # Render V5's own decoded semantic channels aligned under ego coordinate frame
     if bev_semantic_probs is not None and bev_semantic_probs.shape[0] >= 7:
-        map_top, map_bot = 46, cy + int(8.0 * scale_x)
-        map_left, map_right = 24, panel_w - 24
-        mw, mh = max(1, map_right - map_left), max(1, map_bot - map_top)
         sem = np.zeros((mh, mw, 3), dtype=np.uint8)
         # Channels: 0 vehicle, 1 ped, 2 obstacle, 3 drivable road, 4 workzone, 5 dashed, 6 solid, 7 crosswalk
         layer_spec = (
@@ -148,21 +153,19 @@ def _draw_vector_and_scene_panel(
         for idx, pt in enumerate(w_pts[1:]):
             cv2.circle(panel, pt, 4 if idx % 2 == 0 else 3, (145, 255, 185), -1, lineType=cv2.LINE_AA)
 
+    # Calibrated 3D ego Tesla sedan centered directly at (cx, cy) = (420, 326), 100% unclipped above speed bar
     bev_car_calib = orbital_camera_calibration(
         theta_rad=0.0,
-        radius=23.0,
-        pitch_deg=-74.0,
-        fov_deg=52.0,
+        radius=22.0,
+        pitch_deg=-48.0,
+        fov_deg=95.0,
         width=panel_w,
         height=panel_h,
-        target=(9.0, 0.0, 0.0),
+        target=(3.81, 0.0, 0.4),
     )
     panel = OverlayRenderer(width=panel_w, height=panel_h).render_ego_car_3d(
-        panel, bev_car_calib, steer=steer, brake=0.0
+        panel, bev_car_calib, steer=steer, brake=brake
     )
-
-    base_y = panel_h - 20
-    top_y = int(panel_h * 0.79)
     cv2.rectangle(panel, (18, top_y), (panel_w - 18, base_y), (24, 29, 40), -1)
     cv2.putText(
         panel,
@@ -302,6 +305,7 @@ def render_v5_cockpit_frame(
         target_speed_mps=float(ctrl["target_speed"]),
         steer=steer,
         bev_semantic_probs=ctrl.get("bev_semantic_probs"),
+        brake=brk,
     )
     return canvas
 
