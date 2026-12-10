@@ -14,7 +14,7 @@ import torch
 from eval.carla_showcase_2m30s import _encode_showcase_mp4
 from eval.render_decision_video import _draw_front_trajectory_overlay
 from inference.engine import AutonomousDrivingEngine
-from models.common.overlay_renderer import OverlayRenderer
+from models.common.overlay_renderer import OverlayRenderer, orbital_camera_calibration
 from models.reality_view.geo_flow_refiner import (
     GeoFlowRealityView,
     build_drone_calibration_from_pose,
@@ -148,8 +148,18 @@ def _draw_vector_and_scene_panel(
         for idx, pt in enumerate(w_pts[1:]):
             cv2.circle(panel, pt, 4 if idx % 2 == 0 else 3, (145, 255, 185), -1, lineType=cv2.LINE_AA)
 
-    cv2.rectangle(panel, (cx - 10, cy - 18), (cx + 10, cy + 18), (245, 250, 255), -1)
-    cv2.rectangle(panel, (cx - 10, cy - 18), (cx + 10, cy + 18), (60, 200, 255), 2)
+    bev_car_calib = orbital_camera_calibration(
+        theta_rad=0.0,
+        radius=20.0,
+        pitch_deg=-72.0,
+        fov_deg=52.0,
+        width=panel_w,
+        height=panel_h,
+        target=(5.5, 0.0, 0.0),
+    )
+    panel = OverlayRenderer(width=panel_w, height=panel_h).render_ego_car_3d(
+        panel, bev_car_calib, steer=steer, brake=0.0
+    )
 
     base_y = panel_h - 20
     top_y = int(panel_h * 0.79)
