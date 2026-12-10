@@ -90,7 +90,7 @@ def precompute_all(
     vae = AutoencoderDC.from_pretrained(pretrained_id, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
     scaling = float(getattr(vae.config, "scaling_factor", 0.41407))
 
-    uve = UniversalVisionEncoder(backbone="convnext_tiny", out_dim=256, pretrained=False).to(device).eval()
+    uve = UniversalVisionEncoder(name="convnext_tiny", out_dim=256, pretrained=False).to(device).eval()
     if Path(uve_ckpt).is_file():
         ck = torch.load(uve_ckpt, map_location="cpu")
         sd = ck.get("uve_state_dict", ck.get("model_state_dict", ck))
