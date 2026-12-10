@@ -506,7 +506,12 @@ class GeoFlowRealityView(nn.Module):
     ) -> torch.Tensor:
         """Generate complete sharp RGB [B, 3, H, W] in [0, 1] in 4 real-time Euler flow steps."""
         p_norm = proj_rgb_01 * 2.0 - 1.0
-        noise = torch.zeros_like(p_norm) if deterministic else torch.randn_like(p_norm)
+        if deterministic:
+            gen = torch.Generator(device=p_norm.device)
+            gen.manual_seed(42)
+            noise = torch.randn(p_norm.shape, generator=gen, device=p_norm.device, dtype=p_norm.dtype)
+        else:
+            noise = torch.randn_like(p_norm)
         x = proj_mask * p_norm + (1.0 - proj_mask) * noise
         b = x.shape[0]
         steps = max(1, int(num_steps))
