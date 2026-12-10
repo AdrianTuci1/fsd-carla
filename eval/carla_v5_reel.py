@@ -384,7 +384,9 @@ def generate_v5_videos(
                     r_written += 1
 
                 sample, _, done, info = env.step(ctrl["steer"], ctrl["throttle"], ctrl["brake"])
-                ep_dist = float(env.metrics.distance_m)
+                m = info.get("metrics")
+                if m is not None and hasattr(m, "distance_m"):
+                    ep_dist = float(m.distance_m)
                 ep_col += int(info.get("collision", 0))
                 if done or (r_written >= total_reel_frames and s_written >= total_showcase_frames):
                     break
