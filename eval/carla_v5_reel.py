@@ -3,15 +3,24 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 from pathlib import Path
 
 import cv2
 import numpy as np
+import torch
 
 from eval.carla_showcase_2m30s import _encode_showcase_mp4
 from eval.render_decision_video import _draw_front_trajectory_overlay
 from inference.engine import AutonomousDrivingEngine
+from models.common.overlay_renderer import OverlayRenderer
+from models.reality_view.geo_flow_refiner import (
+    GeoFlowRealityView,
+    build_drone_calibration_from_pose,
+    build_orbital_pose,
+    project_multiframe_to_view,
+)
 from sim.carla_env import CarlaClosedLoopEnv
 
 _NAV_NAMES = {
@@ -175,6 +184,7 @@ def render_v5_cockpit_frame(
     time_s: float,
     total_s: float,
     speed_hist: list[float],
+    reality_title: str = "REALITY VIEW V5 (GEOFLOW 3D + OVERLAY)",
 ) -> np.ndarray:
     """Render 1920x1080 FSD v15 / V5 Cockpit Frame with full Grounded XAI & SANA-SF Reality View."""
     canvas = np.full((1080, 1920, 3), 14, dtype=np.uint8)
@@ -265,10 +275,10 @@ def render_v5_cockpit_frame(
     )
     canvas[804:1080, 0:1080] = xai_panel
 
-    # Right top: SANA-SF Neural Reality View V5 (840x486)
+    # Right top: Reality View V5 (840x486)
     rv_resized = cv2.resize(reality_rgb, (840, 486), interpolation=cv2.INTER_CUBIC)
-    cv2.rectangle(rv_resized, (10, 10), (415, 38), (15, 20, 28), -1)
-    cv2.putText(rv_resized, "REALITY VIEW V5 (SANA-SF NEURAL 3D)", (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (130, 230, 255), 1)
+    cv2.rectangle(rv_resized, (10, 10), (455, 38), (15, 20, 28), -1)
+    cv2.putText(rv_resized, reality_title, (18, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (130, 230, 255), 1)
     canvas[54:540, 1080:1920] = rv_resized
 
     # Right bottom: V5 Native Scene Grounding + Vector Trajectory XAI (840x540)
@@ -289,6 +299,7 @@ def render_v5_cockpit_frame(
 def generate_v5_videos(
     vla_v5_ckpt: str | Path,
     sana_ckpt: str | Path | None = None,
+    geoflow_ckpt: str | Path | None = None,
     output_dir: str | Path = "/checkpoints/v5_eval_reel",
 ) -> dict:
     """Run V5-HD closed-loop driving in CARLA 1.0 UE5.8 and render Showcase + 2m30s Explainable AI Navigation Reel."""
@@ -296,6 +307,19 @@ def generate_v5_videos(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     engine = AutonomousDrivingEngine(vla_v5_ckpt=vla_v5_ckpt, sana_ckpt=sana_ckpt)
+    geoflow_model = None
+    overlay_renderer = None
+    gf_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if geoflow_ckpt is not None and Path(geoflow_ckpt).is_file():
+        ck = torch.load(geoflow_ckpt, map_location="cpu", weights_only=False)
+        geoflow_model = GeoFlowRealityView(
+            base_ch=int(ck.get("base_ch", 96)),
+            cond_dim=int(ck.get("cond_dim", 256)),
+        ).to(gf_device).eval()
+        geoflow_model.load_state_dict(ck.get("model", ck.get("model_state_dict", ck)))
+        overlay_renderer = OverlayRenderer(width=512, height=288)
+        print(f"[V5-HD Reel] Loaded GeoFlow V5.1 Sharp from {geoflow_ckpt} (gentle +-14deg orbital + 3D Tesla overlay)", flush=True)
+
     scenarios = [
         ("Town10HD", 0, 24, 10, 0, "Urban Avenue & Signalized Traffic"),
         ("Town15", 1, 20, 10, 0, "Roundabout & Curved Road Cruise"),
@@ -312,7 +336,13 @@ def generate_v5_videos(
     sw = cv2.VideoWriter(str(showcase_raw), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1920, 1080))
     rw = cv2.VideoWriter(str(reel_raw), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1920, 1080))
 
-    env = CarlaClosedLoopEnv(port=2000, town="Town10HD", enable_drone_cam=(sana_ckpt is None))
+    use_geoflow = geoflow_model is not None
+    env = CarlaClosedLoopEnv(
+        port=2000,
+        town="Town10HD",
+        enable_depth=use_geoflow,
+        enable_drone_cam=(not use_geoflow and sana_ckpt is None),
+    )
     total_showcase_frames = 720
     total_reel_frames = 1500
     s_written = 0
@@ -331,6 +361,9 @@ def generate_v5_videos(
             )
             engine.reset()
             speed_hist: list[float] = []
+            # Distance-spaced history buffer for clean under-car road even when stopped at red lights
+            gf_hist: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            last_hist_xy: np.ndarray | None = None
             max_steps = 280
             ep_dist = 0.0
             ep_col = 0
@@ -343,7 +376,56 @@ def generate_v5_videos(
                     calibs=sample.calibs,
                     nav_command=sample.nav_command,
                 )
-                if sana_ckpt is not None:
+                if geoflow_model is not None:
+                    dep_6 = (sample.metadata or {}).get("depth_6cam_low")
+                    if dep_6 is not None:
+                        xy = sample.ego_pose_4x4[:2, 3].copy()
+                        if last_hist_xy is None or float(np.linalg.norm(xy - last_hist_xy)) >= 2.5:
+                            gf_hist.append((sample.rgb_6cam.copy(), dep_6.astype(np.float32).copy(), sample.ego_pose_4x4.copy()))
+                            last_hist_xy = xy
+                            if len(gf_hist) > 3:
+                                gf_hist.pop(0)
+
+                        # Gentle, smooth +-14 deg orbital drift (not aggressive!)
+                        yaw_deg = 14.0 * math.sin(2.0 * math.pi * (step_i / 220.0))
+                        orb_dp = build_orbital_pose(yaw_deg=yaw_deg, radius_m=12.5, height_m=5.0, pitch_deg=-17.5)
+                        t_cal = build_drone_calibration_from_pose(orb_dp, width=512, height=288)
+                        proj_rgb, proj_mask = project_multiframe_to_view(
+                            sample.rgb_6cam,
+                            dep_6.astype(np.float32),
+                            sample.ego_pose_4x4,
+                            gf_hist[:-1],
+                            sample.calibs,
+                            t_cal,
+                            max_depth_m=85.0,
+                            splat_radius=1,
+                            depth_upscale=2,
+                        )
+                        p_t = torch.from_numpy(proj_rgb).permute(2, 0, 1).float().unsqueeze(0).to(gf_device) / 255.0
+                        m_t = torch.from_numpy(proj_mask).float().unsqueeze(0).unsqueeze(0).to(gf_device)
+                        cp_t = torch.tensor(
+                            [[math.sin(math.radians(yaw_deg)), math.cos(math.radians(yaw_deg)), -17.5 / 45.0, 12.5 / 15.0]],
+                            device=gf_device,
+                            dtype=torch.float32,
+                        )
+                        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=gf_device.type == "cuda"):
+                            gen = geoflow_model.sample(p_t, m_t, cp_t, num_steps=4, deterministic=True)[0]
+                        rv_frame = (gen.float().clamp(0, 1) * 255.0).permute(1, 2, 0).cpu().numpy().astype(np.uint8)
+                        # Draw crisp 3D trajectory ribbon + floating chevrons + sculpted 3D Tesla sedan aligned to t_cal
+                        rv_frame = overlay_renderer.render_trajectory_ribbon(
+                            rv_frame, ctrl["waypoints"], t_cal, brake=float(ctrl["brake"]), target_speed=float(ctrl["target_speed"])
+                        )
+                        rv_frame = overlay_renderer.render_floating_route_arrows(
+                            rv_frame, ctrl["waypoints"], t_cal, brake=float(ctrl["brake"]), target_speed=float(ctrl["target_speed"])
+                        )
+                        rv_frame = overlay_renderer.render_ego_car_3d(
+                            rv_frame, t_cal, steer=float(ctrl["steer"]), brake=float(ctrl["brake"])
+                        )
+                        rv_title = f"REALITY VIEW V5 (GEOFLOW 3D | ORBIT {yaw_deg:+.0f}DEG)"
+                    else:
+                        rv_frame = sample.rgb_6cam[0]
+                        rv_title = "REALITY VIEW V5"
+                elif sana_ckpt is not None:
                     rv = engine.generate_reality_view(
                         rgb_6cam=sample.rgb_6cam,
                         calibs=sample.calibs,
@@ -357,9 +439,11 @@ def generate_v5_videos(
                         render_hw=(448, 768),
                     )
                     rv_frame = rv["frame"]
+                    rv_title = "REALITY VIEW V5 (SANA-SF NEURAL 3D)"
                 else:
                     drone_rgb = getattr(env, "latest_drone_rgb", None)
                     rv_frame = drone_rgb if drone_rgb is not None else sample.rgb_6cam[0]
+                    rv_title = "REALITY VIEW V5 (CARLA 3D CHASE)"
                 speed_hist.append(float(sample.ego_speed_mps))
                 if len(speed_hist) > 80:
                     speed_hist.pop(0)
@@ -372,6 +456,7 @@ def generate_v5_videos(
                     time_s=r_written / 10.0,
                     total_s=total_reel_frames / 10.0,
                     speed_hist=speed_hist,
+                    reality_title=rv_title,
                 )
                 bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
                 if si < 6 and step_i < 120 and s_written < total_showcase_frames:

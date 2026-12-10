@@ -758,12 +758,15 @@ def run_v5_eval_and_reel() -> dict:
     if not pol_ckpt.is_file():
         raise FileNotFoundError(f"Missing V5-HD policy checkpoint: {pol_ckpt}")
 
-    # Use CARLA's native 3D drone chase cam alongside V5-HD's full Explainable AI HUD (0.35 GB PyTorch VRAM)
+    # Use GeoFlow V5.1 Sharp (~1.2 GB VRAM) + 3D Tesla Overlay alongside V5-HD Explainable AI (~0.35 GB VRAM)
     rv_ckpt: Path | None = None
+    geoflow_ckpt: Path | None = Path("/checkpoints/reality_view_geoflow_v51/reality_geoflow_best.pt")
+    if not geoflow_ckpt.is_file():
+        geoflow_ckpt = None
 
-    print(f"[V5-HD Eval & Reel] Policy={pol_ckpt} | RealityView={rv_ckpt or 'CARLA 3D Chase Cam'}", flush=True)
+    print(f"[V5-HD Eval & Reel] Policy={pol_ckpt} | GeoFlow={geoflow_ckpt}", flush=True)
     with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
-        res = generate_v5_videos(pol_ckpt, rv_ckpt, output_dir="/checkpoints/v5_hd_eval_reel")
+        res = generate_v5_videos(pol_ckpt, rv_ckpt, geoflow_ckpt=geoflow_ckpt, output_dir="/checkpoints/v5_hd_geoflow_reel")
     ckpt_vol.commit()
     return res
 
