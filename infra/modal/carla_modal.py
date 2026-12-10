@@ -750,17 +750,21 @@ def run_v5_eval_and_reel() -> dict:
     from eval.carla_v5_reel import generate_v5_videos
     from sim.carla_env import CarlaServerProcess
 
-    pol_ckpt = Path("/checkpoints/driving_policy_v5/policy_vla_v5_best.pt")
+    pol_ckpt = Path("/checkpoints/driving_policy_v5_hd/policy_vla_v5_best.pt")
     if not pol_ckpt.is_file():
-        pol_ckpt = Path("/checkpoints/driving_policy_v2/policy_vla_v2_best.pt")
-    rv_ckpt = Path("/checkpoints/reality_view_v5/reality_view_sana_sf_best.pt")
-    if not rv_ckpt.is_file():
-        rv_ckpt = Path("/checkpoints/reality_view_v2/reality_view_sana_sf_best.pt")
-    if not pol_ckpt.is_file() or not rv_ckpt.is_file():
-        raise FileNotFoundError(f"Missing V5/V2 checkpoints: pol={pol_ckpt.exists()} rv={rv_ckpt.exists()}")
+        pol_ckpt = Path("/checkpoints/driving_policy_v5_compact/policy_vla_v5_best.pt")
+    if not pol_ckpt.is_file():
+        pol_ckpt = Path("/checkpoints/driving_policy_v5/policy_vla_v5_best.pt")
+    if not pol_ckpt.is_file():
+        raise FileNotFoundError(f"Missing V5-HD policy checkpoint: {pol_ckpt}")
 
+    rv_ckpt: Path | None = Path("/checkpoints/reality_view_v5/reality_view_sana_sf_best.pt")
+    if not rv_ckpt.is_file():
+        rv_ckpt = None
+
+    print(f"[V5-HD Eval & Reel] Policy={pol_ckpt} | RealityView={rv_ckpt or 'CARLA 3D Chase Cam'}", flush=True)
     with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
-        res = generate_v5_videos(pol_ckpt, rv_ckpt, output_dir="/checkpoints/v5_eval_reel")
+        res = generate_v5_videos(pol_ckpt, rv_ckpt, output_dir="/checkpoints/v5_hd_eval_reel")
     ckpt_vol.commit()
     return res
 

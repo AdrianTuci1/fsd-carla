@@ -101,15 +101,16 @@ def _draw_vector_and_scene_panel(
         map_left, map_right = 24, panel_w - 24
         mw, mh = max(1, map_right - map_left), max(1, map_bot - map_top)
         sem = np.zeros((mh, mw, 3), dtype=np.uint8)
-        # Channels: 0 road, 1 solid, 2 dashed, 3 crosswalk, 4 veh, 5 ped, 6 workzone
+        # Channels: 0 vehicle, 1 ped, 2 obstacle, 3 drivable road, 4 workzone, 5 dashed, 6 solid, 7 crosswalk
         layer_spec = (
-            (0, 0.40, (28, 48, 82)),
-            (2, 0.40, (215, 225, 240)),
-            (1, 0.40, (245, 200, 60)),
-            (3, 0.40, (200, 215, 230)),
-            (6, 0.42, (255, 140, 40)),
-            (4, 0.45, (235, 65, 75)),
-            (5, 0.45, (235, 75, 220)),
+            (3, 0.40, (28, 48, 82)),
+            (5, 0.40, (215, 225, 240)),
+            (6, 0.40, (245, 200, 60)),
+            (7, 0.40, (200, 215, 230)),
+            (4, 0.42, (255, 140, 40)),
+            (2, 0.45, (240, 155, 35)),
+            (0, 0.45, (235, 65, 75)),
+            (1, 0.45, (235, 75, 220)),
         )
         for ch_idx, thr, col in layer_spec:
             ch = cv2.resize(bev_semantic_probs[ch_idx].astype(np.float32), (mw, mh), interpolation=cv2.INTER_LINEAR)
@@ -287,23 +288,23 @@ def render_v5_cockpit_frame(
 
 def generate_v5_videos(
     vla_v5_ckpt: str | Path,
-    sana_ckpt: str | Path,
+    sana_ckpt: str | Path | None = None,
     output_dir: str | Path = "/checkpoints/v5_eval_reel",
 ) -> dict:
-    """Run V5 closed-loop driving in CARLA 1.0 UE5.8 and render Showcase + 2m30s Navigation Reel."""
+    """Run V5-HD closed-loop driving in CARLA 1.0 UE5.8 and render Showcase + 2m30s Explainable AI Navigation Reel."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     engine = AutonomousDrivingEngine(vla_v5_ckpt=vla_v5_ckpt, sana_ckpt=sana_ckpt)
     scenarios = [
-        ("Town10HD", 0, 24, 10, 0, "Urban Avenue & Traffic"),
-        ("Town03_Opt", 1, 22, 12, 0, "Roundabout & Junction Navigation"),
-        ("Town04_Opt", 0, 20, 6, 0, "Multi-Lane Highway Cruise"),
-        ("Town05_Opt", 2, 24, 12, 0, "City Grid & Signalized Turns"),
-        ("Town10HD", 3, 20, 14, 1, "Cloudy Intersection & Pedestrians"),
-        ("Town03_Opt", 4, 22, 10, 0, "Downtown Boulevard Cruise"),
-        ("Town04_Opt", 2, 18, 6, 2, "Sunset Merge & Lane Keep"),
-        ("Town05_Opt", 5, 20, 10, 3, "Wet Pavement Urban Crossing"),
+        ("Town10HD", 0, 24, 10, 0, "Urban Avenue & Signalized Traffic"),
+        ("Town15", 1, 20, 10, 0, "Roundabout & Curved Road Cruise"),
+        ("Town10HD", 2, 22, 12, 1, "Cloudy Intersection & Pedestrians"),
+        ("Town15", 3, 18, 8, 2, "Sunset Highway & Oncoming Lanes"),
+        ("Town10HD", 4, 24, 14, 0, "Downtown Multi-Lane & Crosswalks"),
+        ("Town15", 5, 20, 10, 3, "Wet Pavement & Junction Navigation"),
+        ("Town10HD", 6, 22, 12, 0, "City Grid & Traffic Lights"),
+        ("Town15", 7, 18, 8, 1, "Suburban Boulevard & Turns"),
     ]
 
     showcase_raw = out_dir / "_v5_showcase_raw.mp4"
@@ -311,7 +312,7 @@ def generate_v5_videos(
     sw = cv2.VideoWriter(str(showcase_raw), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1920, 1080))
     rw = cv2.VideoWriter(str(reel_raw), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1920, 1080))
 
-    env = CarlaClosedLoopEnv(port=2000, town="Town10HD")
+    env = CarlaClosedLoopEnv(port=2000, town="Town10HD", enable_drone_cam=(sana_ckpt is None))
     total_showcase_frames = 720
     total_reel_frames = 1500
     s_written = 0
@@ -342,18 +343,23 @@ def generate_v5_videos(
                     calibs=sample.calibs,
                     nav_command=sample.nav_command,
                 )
-                rv = engine.generate_reality_view(
-                    rgb_6cam=sample.rgb_6cam,
-                    calibs=sample.calibs,
-                    waypoints_ego=ctrl["waypoints"],
-                    theta_rad=0.0,
-                    pitch_deg=-17.0,
-                    radius=17.1,
-                    steer=ctrl["steer"],
-                    brake=ctrl["brake"],
-                    target_speed=ctrl["target_speed"],
-                    render_hw=(448, 768),
-                )
+                if sana_ckpt is not None:
+                    rv = engine.generate_reality_view(
+                        rgb_6cam=sample.rgb_6cam,
+                        calibs=sample.calibs,
+                        waypoints_ego=ctrl["waypoints"],
+                        theta_rad=0.0,
+                        pitch_deg=-17.0,
+                        radius=17.1,
+                        steer=ctrl["steer"],
+                        brake=ctrl["brake"],
+                        target_speed=ctrl["target_speed"],
+                        render_hw=(448, 768),
+                    )
+                    rv_frame = rv["frame"]
+                else:
+                    drone_rgb = getattr(env, "latest_drone_rgb", None)
+                    rv_frame = drone_rgb if drone_rgb is not None else sample.rgb_6cam[0]
                 speed_hist.append(float(sample.ego_speed_mps))
                 if len(speed_hist) > 80:
                     speed_hist.pop(0)
@@ -361,7 +367,7 @@ def generate_v5_videos(
                 frame_rgb = render_v5_cockpit_frame(
                     sample=sample,
                     ctrl=ctrl,
-                    reality_rgb=rv["frame"],
+                    reality_rgb=rv_frame,
                     scenario_title=f"{town} | {title}",
                     time_s=r_written / 10.0,
                     total_s=total_reel_frames / 10.0,
