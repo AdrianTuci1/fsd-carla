@@ -1,6 +1,6 @@
 # FSD-CARLA: Vision-Only Autonomous Driving & Interactive 360° Reality View
 
-https://github.com/user-attachments/assets/56e56292-3aaa-4725-8554-71d1c5f619b2
+https://github.com/user-attachments/assets/cc2d9243-514e-4da4-99e7-50b45b207e9f
 
 > **Live CARLA 1.0 (Unreal Engine 5.8) V5-HD + GeoFlow 3D Reality View Showcase (720p H.264 — 2.96 MB)** ([V5-HD + GeoFlow MP4](assets/fsd_carla_v5_hd_geoflow_showcase.mp4) · [poster](assets/fsd_carla_v5_hd_geoflow_poster.png) · [V4 2m30s backup](assets/fsd_carla_ue58_showcase.mp4)): Vision-only closed-loop rollout across **8 `Town10HD` & `Town15` routes (`0` collisions, `39–45 Hz` live)** combining **Driving Policy V5-HD** (`88.5M`, `95.95%` TL acc / `95.35%` RED recall, `97.04%` Sign acc, `32×32` HD BEV + native Explainable AI) and **GeoFlow V5.1 Sharp** (`33.0M`, `~1.2 GB VRAM` FP16, gentle `±14°` orbital 3D view + sculpted 3D ego car & trajectory ribbon).
 
