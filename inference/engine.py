@@ -480,9 +480,6 @@ class AutonomousDrivingEngine:
             stop_prob = safe.stop_prob
             reason = safe.reason
             min_haz = safe.min_hazard_dist_m
-            lane_nudge = self.safety_shield.compute_lane_steer_correction(bev_probs)
-            if lane_nudge != 0.0:
-                steer = float(np.clip(steer + lane_nudge, -1.0, 1.0))
             if reason != "CLEAR":
                 brake = max(brake, 0.75 if stop_prob >= 0.7 else 0.4)
                 throttle = 0.0 if brake > 0.2 else throttle
@@ -508,6 +505,10 @@ class AutonomousDrivingEngine:
                 reason = "OBSTACLE_IN_PATH"
             elif risk_probs[3] >= 0.55 or stop_prob >= 0.65:
                 reason = "STOP_SIGN"
+
+        # Anchor steering with PurePursuitPID on predicted waypoints so the car tracks the lane cleanly
+        pid_cmd = self.pid.step(wps, tgt_speed, ego_speed, stop_prob=stop_prob, dt=0.1)
+        steer = float(np.clip(0.80 * pid_cmd.steer + 0.20 * steer, -1.0, 1.0))
 
         # Gentle anti-inertia launch only when V5 perception + System 2 are strictly CLEAR
         if reason == "CLEAR" and stop_prob < 0.45 and float(np.max(risk_probs)) < 0.55 and ego_speed < 1.2 and float(wps[-1, 0]) > 2.5:

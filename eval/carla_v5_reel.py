@@ -411,11 +411,8 @@ def generate_v5_videos(
                         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=gf_device.type == "cuda"):
                             gen = geoflow_model.sample(p_t, m_t, cp_t, num_steps=4, deterministic=True)[0]
                         rv_frame = (gen.float().clamp(0, 1) * 255.0).permute(1, 2, 0).cpu().numpy().astype(np.uint8)
-                        # Draw crisp 3D trajectory ribbon + floating chevrons + sculpted 3D Tesla sedan aligned to t_cal
+                        # Draw crisp 3D trajectory ribbon + sculpted 3D Tesla sedan aligned to t_cal (no floating arrows)
                         rv_frame = overlay_renderer.render_trajectory_ribbon(
-                            rv_frame, ctrl["waypoints"], t_cal, brake=float(ctrl["brake"]), target_speed=float(ctrl["target_speed"])
-                        )
-                        rv_frame = overlay_renderer.render_floating_route_arrows(
                             rv_frame, ctrl["waypoints"], t_cal, brake=float(ctrl["brake"]), target_speed=float(ctrl["target_speed"])
                         )
                         rv_frame = overlay_renderer.render_ego_car_3d(
