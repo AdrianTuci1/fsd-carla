@@ -869,9 +869,9 @@ class CarlaClosedLoopEnv:
     @staticmethod
     def _drain_rgb_queue(q: queue.Queue, target_frame: int) -> np.ndarray:
         raw = None
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:
-            item = q.get(timeout=5.0)
+            item = q.get(timeout=25.0)
             if item.frame >= target_frame:
                 raw = item
                 break
