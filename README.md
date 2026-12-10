@@ -238,3 +238,21 @@ make test
 6. **Geometry-Guided 3D-Bridge Flow (`models/reality_view/geo_flow_refiner.py`)**: Pure-neural diffusion/transformers cannot learn 3D camera geometry from scratch in 1 hour on 250 shards. Explicitly projecting the 6 RGB+depth cameras onto the target orbital view first and running a 4-step 3D-Bridge Rectified Flow to inpaint occluded holes + ego car works from Epoch 1 (`15.67 -> 17.59 dB` on daytime scenes, `15.1M` params, < 1 GB VRAM FP16).
 7. **Why True Photorealistic Reality View Requires a 1B+ Generative Diffusion Model (`Sana_1600M_512px` + Self-Forcing & Self-Conditioning)**: While `GeoFlow V5.1 Sharp` (`33M` from scratch) produces crisp road markings and continuous under-car asphalt in `< 1.2 GB` VRAM, a small scratch UNet lacks world priors and **cannot photorealistically inpaint unseen regions** (tall buildings, sky, roofs, occluded street corners). The only professional, production-grade path is a **1B+ pretrained Linear-Attention diffusion model (`Sana_1600M_512px`, `1.6B`)** conditioned on aligned `DC-AE 32×` 3D projections (`ZeroInit3DControlAdapter`), trained for **24–44 GPU hours on larger multi-angle datasets** using **Self-Forcing + Self-Conditioning + Rolling KV-Cache**, and distilled to **1–2 steps (INT8/FP8)** to sustain **30–40 FPS in `< 4 GB VRAM`**. The complete 4-stage pipeline is ready in [`models/reality_view/sana_3d_self_forcing.py`](models/reality_view/sana_3d_self_forcing.py), [`training/reality_view/precompute_sana3d_latents.py`](training/reality_view/precompute_sana3d_latents.py), [`training/reality_view/train_sana3d_self_forcing.py`](training/reality_view/train_sana3d_self_forcing.py), and [`scripts/run_rtx3090_sana3d_pipeline.sh`](scripts/run_rtx3090_sana3d_pipeline.sh).
 
+---
+
+### Future Improvement Roadmap (When Compute Budget Is Available)
+
+> **Note for future iterations (humans & AI agents):** V5-HD currently drives 100% autonomously (zero CARLA autopilot/oracle in the loop, using only 6 RGB cameras + `ego_speed` + coarse GPS route), but is visibly **undertrained** due to the small ~200-episode (~1 hr) pure Behavior Cloning dataset. Prioritize these upgrades in exact impact order:
+
+1. **DAgger + Lateral Perturbation Recovery Data (`500 – 1,500+` episodes, highest ROI for lane centering):**
+   - Pure expert demonstrations stay perfectly centered, causing **covariate shift** in closed-loop: once the policy drifts 40–50 cm toward the curb or oncoming line, it enters out-of-distribution states and hugs the road edge.
+   - Fix: collect recovery episodes with synthetic lateral/yaw perturbations during expert driving + run on-policy **DAgger** rounds (`infra/modal/carla_modal.py::run_dagger`) so the policy explicitly learns strong lane-centering recovery.
+2. **Temporal BEV Fusion (`4 – 6` odometry-warped history frames):**
+   - `V5SceneGroundingHead` currently decodes BEV from single-frame pooled tokens (`6 × 9×16`), causing occasional flickering or missed vehicles/pedestrians during turns and occlusions.
+   - Fix: add a lightweight temporal BEV queue warped by `relative_pose_se3` (as in V4 / BEVFormer) so vehicles, lanes, and crosswalks remain temporally persistent.
+3. **Dedicated High-Res Front Camera Branch (`front_rgb_hr`) for Distant Traffic Lights & Lane Markings:**
+   - Feed native high-resolution crops of the front camera directly into the traffic-light/sign and lane heads so distant lights (`35 – 50 m`) and faded road markings are no longer bottlenecked by downscaled `288×512` inputs.
+4. **Photorealistic 360° Reality View V6 (`Sana_1600M_512px` + Self-Forcing & Self-Conditioning):**
+   - Run the prepared 4-stage pipeline ([`scripts/run_rtx3090_sana3d_pipeline.sh`](scripts/run_rtx3090_sana3d_pipeline.sh)) for **24–44 GPU hours** on a larger multi-angle orbital dataset (`500+` shards) and distill to **1–2 steps (INT8/FP8)** for **30–40 FPS @ < 4 GB VRAM**.
+
+
