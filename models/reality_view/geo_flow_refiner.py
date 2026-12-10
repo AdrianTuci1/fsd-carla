@@ -59,30 +59,43 @@ def build_orbital_pose(
     return (dx, dy_iso, float(height_m), float(pitch_deg), float(fov_deg), float(yaw_deg))
 
 
-def project_6cam_to_view(
+def _unproject_6cam_points(
     rgb_6cam: np.ndarray,
     depth_6cam: np.ndarray,
     calibs: list[CameraCalibration],
-    target_calib: CameraCalibration,
     max_depth_m: float = 85.0,
-    splat_radius: int = 2,
+    depth_upscale: int = 2,
+    max_z_ego: float | None = None,
+    edge_grad_thresh: float = 2.5,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fast vectorized 3D unprojection of 6 RGB+Depth cameras into target_calib -> (rgb uint8, mask float32)."""
-    th, tw = target_calib.height, target_calib.width
+    """Unproject 6 RGB+Depth cameras into ego ISO 3D points with 2x depth upsampling & flying-edge rejection."""
     pts_list = []
     cols_list = []
+    up = max(1, int(depth_upscale))
 
     for i in range(min(len(calibs), rgb_6cam.shape[0])):
         calib = calibs[i]
         rgb = rgb_6cam[i]
         dep = depth_6cam[i].astype(np.float32)
         dh, dw = dep.shape[:2]
+
+        # Upsample low-res depth toward full RGB resolution so crisp lane markings & edges are preserved
+        th_d = min(rgb.shape[0], dh * up)
+        tw_d = min(rgb.shape[1], dw * up)
+        if (th_d, tw_d) != (dh, dw):
+            dep = cv2.resize(dep, (tw_d, th_d), interpolation=cv2.INTER_LINEAR)
+            dh, dw = th_d, tw_d
+
         if rgb.shape[:2] != (dh, dw):
             rgb_s = cv2.resize(rgb, (dw, dh), interpolation=cv2.INTER_AREA)
         else:
             rgb_s = rgb
 
-        # Scale intrinsics K from calib.width/height to dep's (dw, dh)
+        # Reject interpolated flying-pixel depth discontinuities at foreground/background boundaries
+        gx = np.abs(np.diff(dep, axis=1, prepend=dep[:, :1]))
+        gy = np.abs(np.diff(dep, axis=0, prepend=dep[:1, :]))
+        smooth_d = (gx < edge_grad_thresh) & (gy < edge_grad_thresh)
+
         sx = float(dw) / float(calib.width)
         sy = float(dh) / float(calib.height)
         K_s = calib.K.astype(np.float64).copy()
@@ -94,7 +107,7 @@ def project_6cam_to_view(
 
         ys, xs = np.meshgrid(np.arange(dh, dtype=np.float32), np.arange(dw, dtype=np.float32), indexing="ij")
         d_flat = dep.reshape(-1)
-        valid = (d_flat > 0.5) & (d_flat < max_depth_m) & np.isfinite(d_flat)
+        valid = (d_flat > 0.5) & (d_flat < max_depth_m) & np.isfinite(d_flat) & smooth_d.reshape(-1)
         if not np.any(valid):
             continue
         u = xs.reshape(-1)[valid]
@@ -106,26 +119,44 @@ def project_6cam_to_view(
         pts_cam = (pix @ K_inv.T) * d[:, None]
         T_ec = calib.T_ego_from_cam
         pts_ego = pts_cam @ T_ec[:3, :3].T + T_ec[:3, 3][None, :]
+        if max_z_ego is not None:
+            keep_z = pts_ego[:, 2] <= float(max_z_ego)
+            if not np.any(keep_z):
+                continue
+            pts_ego = pts_ego[keep_z]
+            cols = cols[keep_z]
         pts_list.append(pts_ego)
         cols_list.append(cols)
 
+    if not pts_list:
+        return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.uint8)
+    return np.concatenate(pts_list, axis=0), np.concatenate(cols_list, axis=0)
+
+
+def _splat_points_to_view(
+    pts_ego: np.ndarray,
+    cols: np.ndarray,
+    target_calib: CameraCalibration,
+    splat_radius: int = 1,
+    priority_bias: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project ego-frame 3D points into target_calib with far-to-near painter's sort."""
+    th, tw = target_calib.height, target_calib.width
     out_rgb = np.zeros((th, tw, 3), dtype=np.uint8)
     out_mask = np.zeros((th, tw), dtype=np.float32)
-    if not pts_list:
+    if len(pts_ego) == 0:
         return out_rgb, out_mask
 
-    pts_all = np.concatenate(pts_list, axis=0)
-    cols_all = np.concatenate(cols_list, axis=0)
-
     T_te = target_calib.T_cam_from_ego
-    pts_t = pts_all @ T_te[:3, :3].T + T_te[:3, 3][None, :]
+    pts_t = pts_ego @ T_te[:3, :3].T + T_te[:3, 3][None, :]
     z = pts_t[:, 2]
     in_front = z > 0.4
     if not np.any(in_front):
         return out_rgb, out_mask
     pts_t = pts_t[in_front]
-    cols_all = cols_all[in_front]
+    cols = cols[in_front]
     z = z[in_front]
+    pb = priority_bias[in_front] if priority_bias is not None else None
 
     K_t = target_calib.K
     u_t = (K_t[0, 0] * (pts_t[:, 0] / z) + K_t[0, 2]).round().astype(np.int32)
@@ -134,14 +165,11 @@ def project_6cam_to_view(
     if not np.any(in_img):
         return out_rgb, out_mask
 
-    u_t = u_t[in_img]
-    v_t = v_t[in_img]
-    z = z[in_img]
-    cols_all = cols_all[in_img]
-
-    # Far-to-near painter's sort so nearer objects overwrite farther background
-    order = np.argsort(-z)
-    u_t, v_t, cols_all = u_t[order], v_t[order], cols_all[order]
+    u_t, v_t, z, cols = u_t[in_img], v_t[in_img], z[in_img], cols[in_img]
+    # Painter's sort: higher priority_bias (past ground frames) drawn first so current-frame objects always win
+    sort_key = z + (pb[in_img] if pb is not None else 0.0)
+    order = np.argsort(-sort_key)
+    u_t, v_t, cols = u_t[order], v_t[order], cols[order]
 
     r = max(0, int(splat_radius))
     for dv in range(-r, r + 1):
@@ -150,9 +178,96 @@ def project_6cam_to_view(
                 continue
             uu = np.clip(u_t + du, 0, tw - 1)
             vv = np.clip(v_t + dv, 0, th - 1)
-            out_rgb[vv, uu] = cols_all
+            out_rgb[vv, uu] = cols
             out_mask[vv, uu] = 1.0
     return out_rgb, out_mask
+
+
+def project_6cam_to_view(
+    rgb_6cam: np.ndarray,
+    depth_6cam: np.ndarray,
+    calibs: list[CameraCalibration],
+    target_calib: CameraCalibration,
+    max_depth_m: float = 85.0,
+    splat_radius: int = 1,
+    depth_upscale: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fast vectorized 3D unprojection of 6 RGB+Depth cameras into target_calib -> (rgb uint8, mask float32)."""
+    pts_all, cols_all = _unproject_6cam_points(
+        rgb_6cam, depth_6cam, calibs, max_depth_m=max_depth_m, depth_upscale=depth_upscale
+    )
+    return _splat_points_to_view(pts_all, cols_all, target_calib, splat_radius=splat_radius)
+
+
+def project_multiframe_to_view(
+    rgb_cur: np.ndarray,
+    depth_cur: np.ndarray,
+    ego_pose_cur: np.ndarray,
+    history_frames: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    calibs: list[CameraCalibration],
+    target_calib: CameraCalibration,
+    max_depth_m: float = 85.0,
+    splat_radius: int = 1,
+    depth_upscale: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project current frame + static ground (z <= 0.45m) from past/neighbor frames to fill the under-car blind spot."""
+    pts_cur, cols_cur = _unproject_6cam_points(
+        rgb_cur, depth_cur, calibs, max_depth_m=max_depth_m, depth_upscale=depth_upscale
+    )
+    pts_parts = [pts_cur]
+    col_parts = [cols_cur]
+    prio_parts = [np.zeros(len(pts_cur), dtype=np.float32)]
+
+    if history_frames:
+        T_inv_cur = np.linalg.inv(ego_pose_cur.astype(np.float64))
+        for rgb_h, dep_h, pose_h in history_frames:
+            # Ground-only accumulation (z <= 0.45m) fills road & lane markings under the ego car with zero car ghosting
+            pts_h, cols_h = _unproject_6cam_points(
+                rgb_h, dep_h, calibs, max_depth_m=45.0, depth_upscale=depth_upscale, max_z_ego=0.45
+            )
+            if len(pts_h) == 0:
+                continue
+            T_rel = (T_inv_cur @ pose_h.astype(np.float64)).astype(np.float32)
+            pts_h_cur = pts_h @ T_rel[:3, :3].T + T_rel[:3, 3][None, :]
+            pts_parts.append(pts_h_cur)
+            col_parts.append(cols_h)
+            # Draw historical ground behind current-frame points (+200m bias) so moving vehicles always overwrite road
+            prio_parts.append(np.full(len(pts_h_cur), 200.0, dtype=np.float32))
+
+    pts_all = np.concatenate(pts_parts, axis=0)
+    cols_all = np.concatenate(col_parts, axis=0)
+    prio_all = np.concatenate(prio_parts, axis=0)
+    return _splat_points_to_view(pts_all, cols_all, target_calib, splat_radius=splat_radius, priority_bias=prio_all)
+
+
+def project_ego_footprint_mask(target_calib: CameraCalibration) -> np.ndarray:
+    """Project the 3D ego-car bounding box into target_calib -> float32 mask [H, W] (1 inside car, 0 outside).
+
+    Used during training to downweight supervision inside CARLA's ego car so the generator keeps clean
+    accumulated road/lane markings underneath for a separate Three.js / 3D ego-car overlay.
+    """
+    th, tw = target_calib.height, target_calib.width
+    mask = np.zeros((th, tw), dtype=np.float32)
+    corners = np.array(
+        [
+            [x, y, z]
+            for x in (-2.4, 2.4)
+            for y in (-1.05, 1.05)
+            for z in (0.0, 1.65)
+        ],
+        dtype=np.float32,
+    )
+    T_te = target_calib.T_cam_from_ego
+    pts_t = corners @ T_te[:3, :3].T + T_te[:3, 3][None, :]
+    z = pts_t[:, 2]
+    if np.any(z <= 0.4):
+        return mask
+    K_t = target_calib.K
+    u = (K_t[0, 0] * (pts_t[:, 0] / z) + K_t[0, 2]).round().astype(np.int32)
+    v = (K_t[1, 1] * (pts_t[:, 1] / z) + K_t[1, 2]).round().astype(np.int32)
+    hull = cv2.convexHull(np.stack([u, v], axis=-1).reshape(-1, 1, 2))
+    cv2.fillConvexPoly(mask, hull, 1.0)
+    return mask
 
 
 def _time_emb(t: torch.Tensor, dim: int) -> torch.Tensor:
@@ -201,16 +316,52 @@ class _BottleneckAttn(nn.Module):
         return tok.transpose(1, 2).reshape(b, c, h, w)
 
 
+class VGGPerceptualLoss(nn.Module):
+    """Frozen multi-scale VGG16 perceptual loss to eliminate L1 blur and sharpen lane markings/buildings."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        from torchvision.models import VGG16_Weights, vgg16
+
+        feats = vgg16(weights=VGG16_Weights.DEFAULT).features
+        self.slices = nn.ModuleList(
+            [
+                feats[:4].eval(),   # relu1_2 (fine edges, lane markings)
+                feats[4:9].eval(),  # relu2_2 (textures, curbs, car shapes)
+                feats[9:16].eval(), # relu3_3 (structures, buildings, trees)
+            ]
+        )
+        for p in self.parameters():
+            p.requires_grad = False
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+    def forward(self, pred_01: torch.Tensor, tgt_01: torch.Tensor, mask_w: torch.Tensor | None = None) -> torch.Tensor:
+        if mask_w is not None:
+            pred_01 = pred_01 * mask_w + tgt_01 * (1.0 - mask_w)
+        x = (pred_01.float() - self.mean) / self.std
+        y = (tgt_01.float() - self.mean) / self.std
+        loss = torch.zeros((), device=pred_01.device, dtype=torch.float32)
+        weights = (0.45, 0.35, 0.20)
+        for sl, w in zip(self.slices, weights):
+            x = sl(x)
+            with torch.no_grad():
+                y = sl(y)
+            loss = loss + w * F.l1_loss(x, y)
+        return loss
+
+
 class GeoFlowRealityView(nn.Module):
-    """3D-Bridge Rectified Flow Generative Reality View (~26M params, <1GB VRAM FP16, 35-50 FPS).
+    """3D-Bridge Rectified Flow Generative Reality View (15M-34M params, <1.5GB VRAM FP16, 25-45 FPS).
 
     Input channels (7): [x_t (3), proj_rgb (3), proj_mask (1)] -> predicts flow velocity v = x_1 - x_0.
     At t=0, x_0 = proj_rgb * mask + noise * (1 - mask), preserving exact 3D projected scene while
-    generatively inpainting occluded holes, ego car, roofs, buildings, and sky in 4 Euler steps.
+    generatively inpainting occluded holes, roofs, buildings, and sky in 4 Euler steps.
     """
 
-    def __init__(self, base_ch: int = 64, cond_dim: int = 256) -> None:
+    def __init__(self, base_ch: int = 96, cond_dim: int = 256) -> None:
         super().__init__()
+        self.base_ch = int(base_ch)
         self.cond_dim = int(cond_dim)
         c1, c2, c3, c4 = base_ch, base_ch * 2, base_ch * 4, base_ch * 6
 
@@ -271,11 +422,15 @@ class GeoFlowRealityView(nn.Module):
         return self.out_conv(F.silu(self.out_norm(d1)))
 
     @staticmethod
-    def _grad_loss(pred: torch.Tensor, tgt: torch.Tensor) -> torch.Tensor:
+    def _grad_loss(pred: torch.Tensor, tgt: torch.Tensor, mask_w: torch.Tensor | None = None) -> torch.Tensor:
         dx_p = pred[:, :, :, 1:] - pred[:, :, :, :-1]
         dx_t = tgt[:, :, :, 1:] - tgt[:, :, :, :-1]
         dy_p = pred[:, :, 1:, :] - pred[:, :, :-1, :]
         dy_t = tgt[:, :, 1:, :] - tgt[:, :, :-1, :]
+        if mask_w is not None:
+            wx = mask_w[:, :, :, 1:]
+            wy = mask_w[:, :, 1:, :]
+            return (wx * (dx_p - dx_t).abs()).mean() + (wy * (dy_p - dy_t).abs()).mean()
         return F.l1_loss(dx_p, dx_t) + F.l1_loss(dy_p, dy_t)
 
     def compute_loss(
@@ -284,13 +439,28 @@ class GeoFlowRealityView(nn.Module):
         proj_rgb_01: torch.Tensor,
         proj_mask: torch.Tensor,
         cam_pose: torch.Tensor,
+        ego_mask: torch.Tensor | None = None,
+        perc_loss: nn.Module | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """3D-Bridge Rectified Flow + clean image L1 + edge-sharpness gradient loss."""
-        x1 = gt_rgb_01 * 2.0 - 1.0
+        """3D-Bridge Rectified Flow + clean image L1 + edge-sharpness + VGG perceptual loss.
+
+        When ego_mask (1 inside CARLA's ego car, 0 outside) is supplied, supervision inside the ego car
+        is replaced with proj_rgb_01 where temporal ground points exist so the generator preserves clean
+        road & lane markings underneath for an external Three.js 3D ego-car overlay.
+        """
+        if ego_mask is not None:
+            # Inside CARLA's ego-car box, supervise toward the real temporal ground projection if available!
+            clean_ground = ego_mask * proj_mask
+            eff_gt = clean_ground * proj_rgb_01 + (1.0 - clean_ground) * gt_rgb_01
+            valid_w = (1.0 - ego_mask * (1.0 - proj_mask)).clamp(0.05, 1.0)
+        else:
+            eff_gt = gt_rgb_01
+            valid_w = torch.ones_like(proj_mask)
+
+        x1 = eff_gt * 2.0 - 1.0
         p_norm = proj_rgb_01 * 2.0 - 1.0
         noise = torch.randn_like(x1)
-        # Bridge source: visible 3D pixels + mild jitter, pure Gaussian noise in occluded holes
-        x0 = proj_mask * (p_norm + 0.08 * noise) + (1.0 - proj_mask) * noise
+        x0 = proj_mask * (p_norm + 0.05 * noise) + (1.0 - proj_mask) * noise
 
         b = x1.shape[0]
         t = torch.rand(b, device=x1.device, dtype=x1.dtype)
@@ -299,20 +469,29 @@ class GeoFlowRealityView(nn.Module):
         v_tgt = x1 - x0
         v_pred = self.predict_velocity(xt, t, p_norm, proj_mask, cam_pose)
 
-        flow_mse = F.mse_loss(v_pred.float(), v_tgt.float())
+        vw = valid_w.float()
+        flow_mse = (vw * (v_pred.float() - v_tgt.float()) ** 2).mean()
         x1_hat = (xt + (1.0 - tb) * v_pred).clamp(-1.0, 1.0)
-        # Weight occluded holes 1.5x so the generative model focuses strongly on sharp hole-filling
-        hole_w = 1.0 + 0.5 * (1.0 - proj_mask.float())
+        hole_w = vw * (1.0 + 0.4 * (1.0 - proj_mask.float()))
         clean_l1 = (hole_w * (x1_hat.float() - x1.float()).abs()).mean()
-        edge_l = self._grad_loss(x1_hat.float(), x1.float())
+        edge_l = self._grad_loss(x1_hat.float(), x1.float(), mask_w=vw)
 
-        total = (flow_mse + 0.8 * clean_l1 + 0.3 * edge_l).to(x1.dtype)
-        mse_01 = F.mse_loss((x1_hat.float() + 1.0) * 0.5, gt_rgb_01.float())
+        pred_01 = (x1_hat.float() + 1.0) * 0.5
+        perc_val = 0.0
+        if perc_loss is not None:
+            p_l = perc_loss(pred_01, eff_gt.float(), mask_w=vw)
+            perc_val = float(p_l.item())
+        else:
+            p_l = torch.zeros((), device=x1.device, dtype=torch.float32)
+
+        total = (flow_mse + 0.7 * clean_l1 + 0.45 * edge_l + 0.25 * p_l).to(x1.dtype)
+        mse_01 = (vw * (pred_01 - eff_gt.float()) ** 2).mean()
         psnr = 10.0 * math.log10(1.0 / max(float(mse_01.item()), 1e-8))
         return total, {
             "total": float(total.item()),
             "flow_mse": float(flow_mse.item()),
             "clean_l1": float(clean_l1.item()),
+            "perc_l": round(perc_val, 4),
             "train_psnr_db": round(psnr, 2),
         }
 
@@ -323,7 +502,7 @@ class GeoFlowRealityView(nn.Module):
         proj_mask: torch.Tensor,
         cam_pose: torch.Tensor,
         num_steps: int = 4,
-        deterministic: bool = False,
+        deterministic: bool = True,
     ) -> torch.Tensor:
         """Generate complete sharp RGB [B, 3, H, W] in [0, 1] in 4 real-time Euler flow steps."""
         p_norm = proj_rgb_01 * 2.0 - 1.0

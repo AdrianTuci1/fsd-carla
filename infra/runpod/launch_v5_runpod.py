@@ -437,14 +437,14 @@ def build_remote_command(
             else ""
         )
         post_sync = (
-            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_geoflow /reality_view_geoflow --force"
+            f" && modal volume put {modal_ckpt_vol} /workspace/checkpoints/reality_view_geoflow_v51 /reality_view_geoflow_v51 --force"
             if modal_sync
             else ""
         )
         run_step = (
             f"{pre_sync}python3 -u -m training.reality_view.train_geo_flow "
-            f"--dataset-dir /workspace/datasets/ue58_v5_dataset --out-dir /workspace/checkpoints/reality_view_geoflow "
-            f"--epochs 8 --batch-size 16 --frame-stride 3 --modal-ckpt-vol {modal_ckpt_vol} --require-cuda{post_sync}"
+            f"--dataset-dir /workspace/datasets/ue58_v5_dataset --out-dir /workspace/checkpoints/reality_view_geoflow_v51 "
+            f"--epochs 10 --batch-size 12 --base-ch 96 --frame-stride 3 --modal-ckpt-vol {modal_ckpt_vol} --require-cuda{post_sync}"
         )
         log_file = "/workspace/train_reality_geoflow.log"
     else:
