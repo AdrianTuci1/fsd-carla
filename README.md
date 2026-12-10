@@ -191,29 +191,27 @@ make test
 └────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Reality View V5 (Optional Decoupled 3D Drone World Model — SANA-Sprint 0.6B + Self-Forcing)
+### Reality View V5 — GeoFlowRealityView (Geometry-Guided 3D Generative 360° View)
 
 ```text
-6 Cameras RGB ──► Shared UVE (frozen from V5-HD) ──► 144 3D-ray tokens
-                                                            │
-Kinematics (speed, steer, brake, yaw) + Drone Pose (x,y,z) ─┤
-                                                            ▼
-                                             UVEMultiCamConditioner
-                                                            │
-   ┌──────────── KV-Cache (last 12 frames) + prev_latent (Self-Conditioning)
-   ▼                                                        ▼
+6 Cameras RGB + Depth (depths_low / Depth-Anything-V2-Small) + Target Orbital Camera Pose (yaw, pitch, radius, height)
+        │
+        ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ SANA-Sprint 0.6B Causal DiT (Linear Attention + Temporal Attention)     │
-│  • Stage 1 MeanFlow (2 steps) + Stage 2 Self-Forcing temporal rollout   │
-│  • Generates 6-frame chunks in 32x compressed latent space [32, 14, 24] │
+│ Vectorized 3D Pinhole Projection (models/reality_view/geo_flow_refiner) │  Exact CARLA -> ISO extrinsics
+│  • Projects 6 ego cameras directly onto the target 360° orbital view    │  -> proj_rgb + proj_mask (holes)
 └──────────────────────────────────┬──────────────────────────────────────┘
                                    ▼
-                     DC-AE 32x Decoder (frozen)
+┌─────────────────────────────────────────────────────────────────────────┐
+│ GeoFlowRealityView — 3D-Bridge Rectified Flow (15.1M params, 4 steps)  │  < 1 GB VRAM (FP16), 35–50 FPS
+│  • Starts from visible 3D pixels + Gaussian noise ONLY in occluded holes│
+│  • Hallucinates ego car + fills missing asphalt/curbs/buildings/sky     │
+└──────────────────────────────────┬──────────────────────────────────────┘
                                    ▼
-               Rotatable 3D Drone Reality View (448x768)
+         Full-Color 360° Rotatable Reality View (256x448 / real-time)
 ```
 
-### Run Comparison (25 Unseen Validation Episodes)
+### Driving Policy Run Comparison (25 Unseen Validation Episodes)
 
 | Experiment | System 2 Architecture | Grounding Resolution | GPU & Cost | Best `val_loss` | `val_tl_acc` | `val_red_rec` | `val_sign_acc` | `val_solid_iou` (oncoming) | `val_veh_iou` | Modal Checkpoint |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -221,10 +219,21 @@ Kinematics (speed, steer, brake, yaw) + Drone Pose (x,y,z) ─┤
 | **V5 Compact Scratch** *(12/12 ep completed)* | 8-layer Transformer from scratch (`14.4M` S2 / `88.4M` total) | `4×6` tokens, `16×16` BEV | RTX A6000 48GB (`$0.69/h`, 5.9m/ep, `~$0.82`) | `1.1010` *(Ep 5)* | `95.0%` *(Ep 6)* | `89.8%` *(Ep 6)* → `68.6%` *(Ep 12)* | `97.4%` *(Ep 6)* | `0.3380` *(Ep 11)* | `0.1151` *(Ep 9)* | `driving_policy_v5_compact` |
 | **V5-HD Compact** *(12/12 ep completed)* | 8-layer Transformer from scratch (`88.5M` total, 35–45 FPS) | **`9×16` HD tokens (6× finer), `32×32` BEV (4× finer) + `pos_weight`** | RTX A6000 48GB (`$0.69/h`, 5.8m/ep, `~$0.86`) | `1.2306` *(Ep 7)* | **`95.95%`** *(Ep 10–11)* | **`95.35%`** *(88.7% prec, 42 FP / 16 FN)* | **`97.04%`** *(Ep 5)* | `0.3021` *(+`0.551` crosswalk)* | **`0.1667`** *(+45% vs Compact)* | `driving_policy_v5_hd` |
 
+### Reality View 360° Run Comparison (Unseen Daytime Validation Scenes)
+
+| Experiment | Architecture | Params / Inference VRAM | GPU & Cost | Daytime Val PSNR | Visual Result | Modal Checkpoint |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| **SANA-Sprint 0.6B** *(stopped Ep 1)* | `Sana_Sprint_0.6B` + frozen UVE | `600M` (~4+ GB) | RTX A6000 | `10.75 dB` | Noisy/broken (`SCMScheduler` TrigFlow mismatch) | — |
+| **SANA-600M 512px** *(stopped Ep 1)* | `Sana_600M_512px` Flow + 360° orbital | `600M` (~4+ GB) | RTX A6000 | `6.94 dB` | Dark speckles (`4×6` UVE tokens lack spatial texture) | — |
+| **FF3D View Synth** *(stopped Ep 1)* | Pure-neural 3D Cross-Attn Transformer | `24.1M` (< 1 GB) | RTX A6000 | `11.30 dB` *(daytime)* | Flat grey blur (nighttime val frames inflated mean to 21.3 dB) | — |
+| **GeoFlowRealityView** *(8/8 ep completed)* | **3D Projection + 4-step 3D-Bridge Rectified Flow** | **`15.1M` (< 1 GB FP16, 35–50 FPS)** | RTX A6000 (`$0.69/h`, `~63m`, **`$0.75`**) | **`17.59 dB`** *(up to `22.0 dB`)* | **Full-color 3D rotatable scenes**, ego-car hallucination, crosswalks/lanes/cars/buildings | `reality_view_geoflow` |
+
 ### Key Root Causes & Fixes Discovered During V5 Iteration
-1. **Scratch Compact System 2 (`14.4M`) outperformed Qwen2.5-3B LoRA (`3.18B`)** on 200 CARLA episodes: lower `val_loss` (`1.101` vs `1.188`), **2.4× faster per epoch**, **~3× faster inference (35–45 FPS)**, and ~2–3 GB VRAM.
+1. **Scratch Compact System 2 (`14.4M`) outperformed Qwen2.5-3B LoRA (`3.18B`)** on 200 CARLA episodes: lower `val_loss` (`1.101` vs `1.188`), **2.4× faster per epoch**, **~3× faster inference (35–45 FPS)**, and ~0.35 GB VRAM (FP16).
 2. **Label/Channel Alignment (`models/driving_policy/v5_vla/scene_grounding.py`)**: Fixed swapped `SIGN_LABELS` (`CONSTRUCTION`/`YIELD`) and `BEV_CHANNEL_NAMES` so grounding outputs and explanations match `data_pipeline/bev_targets.py` (`0=vehicle, 1=pedestrian, 2=obstacle, 3=drivable, 4=construction, 5=lane_dashed, 6=lane_solid, 7=crosswalk`) 100%.
 3. **BEV Vehicle Ceiling (`0.115` IoU in Compact V5)**: Pooling 6 cameras to `4×6` tokens erased distant/parked/oncoming vehicles. **V5-HD** decouples grounding resolution (`grounding_pool_hw=[9, 16]`, `grounding_bev_grid=32`, per-channel `pos_weight`) while keeping fast `4×6` tokens for System 2/1.
 4. **Late-Epoch Red-Light Overfitting**: `val_red_rec` peaked at `89.8%` (Ep 6) and dropped to `68.6%` (Ep 12). **V5-HD** adds `Dropout(0.25)` to `tl_head`/`sign_head` and photometric brightness/contrast jitter (`±15%`) during training.
 5. **Production `SafetyShield` (`models/driving_policy/v1/safety_shield.py`)**: Added temporal red-light debounce (`2`-frame confirm, `0.5s` hold), smooth progressive braking envelope, crosswalk (`ch 7`) pedestrian caution, and solid-lane (`ch 6`) anti-oncoming steering nudge.
+6. **Geometry-Guided 3D-Bridge Flow (`models/reality_view/geo_flow_refiner.py`)**: Pure-neural diffusion/transformers cannot learn 3D camera geometry from scratch in 1 hour on 250 shards. Explicitly projecting the 6 RGB+depth cameras onto the target orbital view first and running a 4-step 3D-Bridge Rectified Flow to inpaint occluded holes + ego car works from Epoch 1 (`15.67 -> 17.59 dB` on daytime scenes, `15.1M` params, < 1 GB VRAM FP16).
+
 
