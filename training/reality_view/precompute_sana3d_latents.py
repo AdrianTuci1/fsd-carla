@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from models.common.geometry import load_sensor_rig
-from models.common.uve_backbone import SharedUniversalVisionEncoder
+from models.common.uve_backbone import UniversalVisionEncoder
 from models.reality_view.geo_flow_refiner import (
     build_drone_calibration_from_pose,
     project_ego_footprint_mask,
@@ -90,7 +90,7 @@ def precompute_all(
     vae = AutoencoderDC.from_pretrained(pretrained_id, subfolder="vae", torch_dtype=torch.bfloat16).to(device).eval()
     scaling = float(getattr(vae.config, "scaling_factor", 0.41407))
 
-    uve = SharedUniversalVisionEncoder(embed_dim=256, pretrained_backbone=False).to(device).eval()
+    uve = UniversalVisionEncoder(backbone="convnext_tiny", out_dim=256, pretrained=False).to(device).eval()
     if Path(uve_ckpt).is_file():
         ck = torch.load(uve_ckpt, map_location="cpu")
         sd = ck.get("uve_state_dict", ck.get("model_state_dict", ck))
@@ -178,7 +178,8 @@ def precompute_all(
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
                 zg = vae.encode(gt_t).latent * scaling
                 zp = vae.encode(pr_t).latent * scaling
-                uv = uve.encode_6cam(cams_t, pool_hw=(4, 6))  # [1, 144, 256]
+                feat = uve(cams_t)
+                uv = F.adaptive_avg_pool2d(feat.flatten(0, 1), (4, 6)).view(1, 6, 256, 24).permute(0, 1, 3, 2).reshape(1, 144, 256)
 
             z_gt_list.append(zg[0].to(torch.float16).cpu())
             z_proj_list.append(zp[0].to(torch.float16).cpu())
