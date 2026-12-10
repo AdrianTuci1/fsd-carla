@@ -758,9 +758,8 @@ def run_v5_eval_and_reel() -> dict:
     if not pol_ckpt.is_file():
         raise FileNotFoundError(f"Missing V5-HD policy checkpoint: {pol_ckpt}")
 
-    rv_ckpt: Path | None = Path("/checkpoints/reality_view_v5/reality_view_sana_sf_best.pt")
-    if not rv_ckpt.is_file():
-        rv_ckpt = None
+    # Use CARLA's native 3D drone chase cam alongside V5-HD's full Explainable AI HUD (0.35 GB PyTorch VRAM)
+    rv_ckpt: Path | None = None
 
     print(f"[V5-HD Eval & Reel] Policy={pol_ckpt} | RealityView={rv_ckpt or 'CARLA 3D Chase Cam'}", flush=True)
     with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
