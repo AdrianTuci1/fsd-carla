@@ -91,6 +91,8 @@ class DualSystemVLAPolicy(nn.Module):
     def reset_temporal(self) -> None:
         self._cached_intent = None
         self._cached_risk_logits = None
+        if self.grounding is not None:
+            self.grounding.reset_temporal()
 
     def export_shared_uve_state(self) -> dict:
         """Export exact Shared UVE + 3D ray/camera embedding state for frozen Reality View V5 parity."""
@@ -144,6 +146,10 @@ class DualSystemVLAPolicy(nn.Module):
             return uve_tok
         return self._pool_feats_to_tokens(uve_feats, self.grounding_pool_hw, cam_rays=cam_rays)
 
+    def _pool_bev_tokens(self, bev_feat_grid: torch.Tensor) -> torch.Tensor:
+        pooled = F.adaptive_avg_pool2d(bev_feat_grid, (8, 8))
+        return pooled.flatten(2).transpose(1, 2)  # [B, 64, uve_dim]
+
     def compute_loss(
         self,
         rgb_6cam: torch.Tensor,
@@ -164,9 +170,54 @@ class DualSystemVLAPolicy(nn.Module):
         gt_sign_dist: torch.Tensor | None = None,
         gt_tl_hm: torch.Tensor | None = None,
         gt_ped_hm: torch.Tensor | None = None,
+        rgb_history: torch.Tensor | None = None,
+        rel_poses_to_next: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         uve_tok, uve_feats = self.extract_uve_tokens(rgb_6cam, cam_rays=cam_rays, return_feats=True)
         s2_out = self.system2(uve_tok, nav_command_ids=nav_command_ids, caption_texts=caption_texts)
+
+        g_loss = torch.zeros((), device=rgb_6cam.device, dtype=uve_tok.dtype)
+        g_stats: dict[str, float] = {}
+        bev_tokens: torch.Tensor | None = None
+        if self.grounding is not None:
+            prev_bev_grid: torch.Tensor | None = None
+            T_last: torch.Tensor | None = None
+            if rgb_history is not None and rel_poses_to_next is not None and rgb_history.shape[1] > 0:
+                with torch.no_grad():
+                    t_hist = rgb_history.shape[1]
+                    for ti in range(t_hist):
+                        h_tok, h_feats = self.extract_uve_tokens(rgb_history[:, ti], cam_rays=cam_rays, return_feats=True)
+                        hg_tok = self.extract_grounding_tokens(h_tok, h_feats, cam_rays=cam_rays)
+                        curr_h = self.grounding.encode_bev_grid(hg_tok)
+                        if prev_bev_grid is None:
+                            prev_bev_grid = curr_h
+                        else:
+                            fused_h = self.grounding.temporal_bev.fuse_pair(
+                                prev_bev_grid, curr_h, rel_poses_to_next[:, ti - 1]
+                            )
+                            prev_bev_grid = curr_h + torch.tanh(self.grounding.temporal_gate) * (fused_h - curr_h)
+                    T_last = rel_poses_to_next[:, -1]
+
+            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
+            g_pred = self.grounding(
+                g_tok,
+                uve_feats[:, 0],
+                prev_bev_grid=prev_bev_grid,
+                T_curr_from_prev=T_last,
+            )
+            bev_tokens = self._pool_bev_tokens(g_pred["bev_feat_grid"])
+            if any(x is not None for x in (gt_bev_sem, gt_tl_state, gt_sign_state, gt_tl_hm, gt_ped_hm)):
+                g_loss, g_stats = self.grounding.compute_loss(
+                    g_pred,
+                    gt_bev_sem=gt_bev_sem,
+                    gt_tl_state=gt_tl_state,
+                    gt_tl_dist=gt_tl_dist,
+                    gt_sign_state=gt_sign_state,
+                    gt_sign_dist=gt_sign_dist,
+                    gt_tl_hm=gt_tl_hm,
+                    gt_ped_hm=gt_ped_hm,
+                )
+
         s1_loss, s1_stats = self.system1.compute_loss(
             gt_waypoints=gt_waypoints,
             gt_controls=gt_controls,
@@ -176,6 +227,8 @@ class DualSystemVLAPolicy(nn.Module):
             intent_latents=s2_out["intent_latents"],
             route_waypoints=route_waypoints,
             ego_speed=ego_speed,
+            bev_tokens=bev_tokens,
+            gt_bev_sem=gt_bev_sem,
         )
         risk_loss = torch.zeros((), device=rgb_6cam.device, dtype=s1_loss.dtype)
         if gt_risk is not None:
@@ -183,24 +236,6 @@ class DualSystemVLAPolicy(nn.Module):
                 s2_out["scene_risk_logits"], gt_risk.to(s2_out["scene_risk_logits"].dtype)
             )
         cap_loss = s2_out.get("caption_loss", torch.zeros((), device=rgb_6cam.device, dtype=s1_loss.dtype))
-
-        g_loss = torch.zeros((), device=rgb_6cam.device, dtype=s1_loss.dtype)
-        g_stats: dict[str, float] = {}
-        if self.grounding is not None and any(
-            x is not None for x in (gt_bev_sem, gt_tl_state, gt_sign_state, gt_tl_hm, gt_ped_hm)
-        ):
-            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
-            g_pred = self.grounding(g_tok, uve_feats[:, 0])
-            g_loss, g_stats = self.grounding.compute_loss(
-                g_pred,
-                gt_bev_sem=gt_bev_sem,
-                gt_tl_state=gt_tl_state,
-                gt_tl_dist=gt_tl_dist,
-                gt_sign_state=gt_sign_state,
-                gt_sign_dist=gt_sign_dist,
-                gt_tl_hm=gt_tl_hm,
-                gt_ped_hm=gt_ped_hm,
-            )
 
         total = s1_loss + 0.25 * risk_loss + 0.15 * cap_loss + 0.75 * g_loss
         return total, {
@@ -223,13 +258,27 @@ class DualSystemVLAPolicy(nn.Module):
         s2_period: int = 3,
         num_flow_steps: int = 2,
         return_attn: bool = True,
+        T_curr_from_prev: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Decoupled Dual-System real-time tick: Shared UVE -> Native Grounding + System 2 + System 1."""
+        """Decoupled Dual-System real-time tick: Shared UVE -> Temporal Grounding + System 2 + System 1."""
         uve_tok, uve_feats = self.extract_uve_tokens(rgb_6cam, cam_rays=cam_rays, return_feats=True)
         if self._cached_intent is None or (step_idx % max(1, s2_period) == 0):
             s2_out = self.system2(uve_tok, nav_command_ids=nav_command_ids)
             self._cached_intent = s2_out["intent_latents"].detach()
             self._cached_risk_logits = s2_out["scene_risk_logits"].detach()
+
+        g_pred = None
+        bev_tokens = None
+        if self.grounding is not None:
+            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
+            g_pred = self.grounding(
+                g_tok,
+                uve_feats[:, 0],
+                T_curr_from_prev=T_curr_from_prev,
+                use_streaming_temporal=True,
+            )
+            bev_tokens = self._pool_bev_tokens(g_pred["bev_feat_grid"])
+
         actions = self.system1.sample_actions(
             uve_tokens=uve_tok,
             intent_latents=self._cached_intent,
@@ -238,12 +287,12 @@ class DualSystemVLAPolicy(nn.Module):
             num_steps=num_flow_steps,
             deterministic=True,
             return_attn=return_attn,
+            bev_tokens=bev_tokens,
         )
         actions["uve_tokens"] = uve_tok
         actions["uve_feats"] = uve_feats
         actions["intent_latents"] = self._cached_intent
         actions["scene_risk_logits"] = self._cached_risk_logits
-        if self.grounding is not None:
-            g_tok = self.extract_grounding_tokens(uve_tok, uve_feats, cam_rays=cam_rays)
-            actions["grounding"] = self.grounding(g_tok, uve_feats[:, 0])
+        if g_pred is not None:
+            actions["grounding"] = g_pred
         return actions

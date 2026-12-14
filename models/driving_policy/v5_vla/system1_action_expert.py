@@ -84,6 +84,9 @@ class System1FlowActionExpert(nn.Module):
         self.default_flow_steps = int(default_flow_steps)
 
         self.uve_proj = nn.Linear(uve_dim, d_model)
+        self.bev_proj = nn.Linear(uve_dim, d_model)
+        self.bev_pos = nn.Parameter(torch.randn(1, 64, d_model) * 0.02)
+        self.bev_gate = nn.Parameter(torch.zeros(1))
         self.intent_proj = nn.Linear(intent_dim, d_model)
         self.route_proj = nn.Linear(2, d_model)
         self.route_pos = nn.Parameter(torch.randn(1, num_route_points, d_model) * 0.02)
@@ -104,6 +107,12 @@ class System1FlowActionExpert(nn.Module):
         self.speed_head = nn.Linear(d_model, 1)
         self.stop_head = nn.Linear(d_model, 1)
 
+        # Anisotropic lane-centering weights: emphasize near/mid waypoints (0-15m) and lateral (y) accuracy
+        wp_w = torch.ones(1, num_waypoints, 2, dtype=torch.float32)
+        wp_w[:, : max(1, num_waypoints // 2), :] = 1.5
+        wp_w[:, :, 1] *= 2.5
+        self.register_buffer("_wp_dir_weight", wp_w, persistent=False)
+
     def _build_ctx(
         self,
         uve_tokens: torch.Tensor,
@@ -111,15 +120,19 @@ class System1FlowActionExpert(nn.Module):
         route_waypoints: torch.Tensor,
         ego_speed: torch.Tensor,
         t: torch.Tensor,
+        bev_tokens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
         r_tok = self.route_proj(route_waypoints / 50.0) + self.route_pos[:, : route_waypoints.shape[1]]
         s_tok = self.speed_proj(ego_speed.view(-1, 1) / 30.0)
         intent_len = intent_latents.shape[1]
         uve_len = uve_tokens.shape[1]
-        cond_ctx = torch.cat(
-            [self.intent_proj(intent_latents), self.uve_proj(uve_tokens), r_tok, s_tok.unsqueeze(1)],
-            dim=1,
-        )
+        ctx_parts = [self.intent_proj(intent_latents), self.uve_proj(uve_tokens)]
+        if bev_tokens is not None:
+            nb = min(bev_tokens.shape[1], self.bev_pos.shape[1])
+            b_tok = (self.bev_proj(bev_tokens[:, :nb]) + self.bev_pos[:, :nb]) * torch.tanh(self.bev_gate)
+            ctx_parts.append(b_tok)
+        ctx_parts.extend([r_tok, s_tok.unsqueeze(1)])
+        cond_ctx = torch.cat(ctx_parts, dim=1)
         cond_vec = self.t_mlp(_time_embed(t, self.d_model)) + s_tok + r_tok.mean(dim=1)
         return cond_ctx, cond_vec, intent_len, uve_len
 
@@ -133,10 +146,11 @@ class System1FlowActionExpert(nn.Module):
         route_waypoints: torch.Tensor,
         ego_speed: torch.Tensor,
         return_attn: bool = False,
+        bev_tokens: torch.Tensor | None = None,
     ):
         b = z_wp.shape[0]
         cond_ctx, cond_vec, intent_len, uve_len = self._build_ctx(
-            uve_tokens, intent_latents, route_waypoints, ego_speed, t
+            uve_tokens, intent_latents, route_waypoints, ego_speed, t, bev_tokens=bev_tokens
         )
         wp_tok = self.wp_in_proj(z_wp) + self.wp_pos
         ctrl_tok = self.ctrl_in_proj(z_ctrl).unsqueeze(1)
@@ -172,6 +186,8 @@ class System1FlowActionExpert(nn.Module):
         intent_latents: torch.Tensor,
         route_waypoints: torch.Tensor,
         ego_speed: torch.Tensor,
+        bev_tokens: torch.Tensor | None = None,
+        gt_bev_sem: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         b = gt_waypoints.shape[0]
         device = gt_waypoints.device
@@ -188,18 +204,67 @@ class System1FlowActionExpert(nn.Module):
         z_ctrl = (1.0 - t_c) * x0_ctrl + t_c * x1_ctrl
 
         v_wp, v_ctrl, pred_spd, pred_stop = self.predict_velocity(
-            z_wp, z_ctrl, t, uve_tokens, intent_latents, route_waypoints, ego_speed
+            z_wp,
+            z_ctrl,
+            t,
+            uve_tokens,
+            intent_latents,
+            route_waypoints,
+            ego_speed,
+            bev_tokens=bev_tokens,
         )
         flow_wp_l = F.mse_loss(v_wp, x1_wp - x0_wp)
         flow_ctrl_l = F.mse_loss(v_ctrl, x1_ctrl - x0_ctrl)
         spd_l = F.smooth_l1_loss(pred_spd.view(-1), gt_speed.view(-1))
         stop_l = F.binary_cross_entropy_with_logits(pred_stop.view(-1), gt_stop.view(-1))
-        loss = flow_wp_l + 0.5 * flow_ctrl_l + 0.35 * spd_l + 0.4 * stop_l
+
+        # Clean-endpoint directional & lane-centering losses (weighted by t so low-noise steps dominate)
+        pred_wp = (z_wp + (1.0 - t_w) * v_wp) * wp_scale
+        pred_ctrl = z_ctrl + (1.0 - t_c) * v_ctrl
+        dir_w = self._wp_dir_weight.to(device=device, dtype=gt_waypoints.dtype)
+        lat_wp_l = (F.smooth_l1_loss(pred_wp / wp_scale, x1_wp, reduction="none") * dir_w * t_w).mean()
+
+        d_pred = pred_wp[:, 1:] - pred_wp[:, :-1]
+        d_gt = gt_waypoints[:, 1:] - gt_waypoints[:, :-1]
+        gt_seg_len = d_gt.norm(dim=-1)
+        moving_mask = (gt_seg_len > 0.15).to(gt_waypoints.dtype)
+        cos_sim = F.cosine_similarity(d_pred, d_gt, dim=-1).clamp(-1.0, 1.0)
+        head_l = (((1.0 - cos_sim) * moving_mask) * t_c).sum() / moving_mask.sum().clamp_min(1.0)
+
+        steer_l = (F.smooth_l1_loss(pred_ctrl[:, 0], gt_controls[:, 0], reduction="none") * t).mean()
+
+        bev_guard_l = torch.zeros((), device=device, dtype=gt_waypoints.dtype)
+        if gt_bev_sem is not None and gt_bev_sem.shape[1] >= 7:
+            # Sample GT solid_lane (ch 6) and off-road (1 - drivable ch 3) along predicted waypoints
+            gx = 2.0 * (24.0 - pred_wp[..., 1].clamp(-23.5, 23.5)) / 48.0 - 1.0
+            gy = 2.0 * (48.0 - pred_wp[..., 0].clamp(-15.5, 47.5)) / 64.0 - 1.0
+            grid = torch.stack([gx, gy], dim=-1).unsqueeze(2).float()
+            bev_f = gt_bev_sem[:, [3, 6]].float()
+            sampled = F.grid_sample(bev_f, grid, mode="bilinear", padding_mode="border", align_corners=False).squeeze(-1)
+            off_road = (1.0 - sampled[:, 0]).clamp(0.0, 1.0)
+            on_solid = sampled[:, 1].clamp(0.0, 1.0)
+            valid_t = (t > 0.25).float().unsqueeze(1)
+            bev_guard_l = ((0.65 * on_solid + 0.35 * off_road) * valid_t).mean().to(gt_waypoints.dtype)
+
+        loss = (
+            flow_wp_l
+            + 0.5 * flow_ctrl_l
+            + 0.35 * spd_l
+            + 0.4 * stop_l
+            + 0.75 * lat_wp_l
+            + 0.35 * head_l
+            + 0.45 * steer_l
+            + 0.25 * bev_guard_l
+        )
         return loss, {
             "flow_wp": float(flow_wp_l.item()),
             "flow_ctrl": float(flow_ctrl_l.item()),
             "spd_l1": float(spd_l.item()),
             "stop_bce": float(stop_l.item()),
+            "lat_wp": float(lat_wp_l.item()),
+            "head_cos": float(head_l.item()),
+            "steer_l1": float(steer_l.item()),
+            "bev_guard": float(bev_guard_l.item()),
         }
 
     @torch.no_grad()
@@ -212,6 +277,7 @@ class System1FlowActionExpert(nn.Module):
         num_steps: int | None = None,
         deterministic: bool = True,
         return_attn: bool = False,
+        bev_tokens: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         steps = max(1, int(num_steps or self.default_flow_steps))
         b = uve_tokens.shape[0]
@@ -232,7 +298,15 @@ class System1FlowActionExpert(nn.Module):
             t = torch.full((b,), s * dt, device=device, dtype=dtype)
             want_attn = return_attn and (s == steps - 1)
             res = self.predict_velocity(
-                z_wp, z_ctrl, t, uve_tokens, intent_latents, route_waypoints, ego_speed, return_attn=want_attn
+                z_wp,
+                z_ctrl,
+                t,
+                uve_tokens,
+                intent_latents,
+                route_waypoints,
+                ego_speed,
+                return_attn=want_attn,
+                bev_tokens=bev_tokens,
             )
             if want_attn:
                 v_wp, v_ctrl, tgt_speed, stop_logit, cam_sal = res

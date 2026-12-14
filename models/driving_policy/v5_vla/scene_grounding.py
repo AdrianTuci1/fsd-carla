@@ -6,6 +6,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from models.driving_policy.v1.vector_space import BEVTemporalFusion
+
 TL_LABELS = ("NONE", "GREEN", "YELLOW", "RED")
 # Must match models.common.geometry.SIGN_LABELS & data_collection.collect_v5_dataset
 SIGN_LABELS = ("NONE", "STOP", "CONSTRUCTION", "SPEED_LIMIT", "YIELD")
@@ -65,6 +67,8 @@ class V5SceneGroundingHead(nn.Module):
         self.norm_q2 = nn.LayerNorm(d_model)
         self.ca2 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_out = nn.LayerNorm(d_model)
+        self.temporal_bev = BEVTemporalFusion(bev_channels=d_model, grid_size=bev_grid_h)
+        self.temporal_gate = nn.Parameter(torch.zeros(1))
 
         # Lightweight semantic BEV decoder -> 128x128 (supports 16x16 standard or 32x32 HD grid)
         if self.bev_grid_h >= 32:
@@ -121,12 +125,11 @@ class V5SceneGroundingHead(nn.Module):
         self.register_buffer("bev_ch_weights", torch.tensor(_BEV_CHANNEL_WEIGHTS[:bev_channels], dtype=torch.float32), persistent=False)
         self.register_buffer("bev_pos_weights", torch.tensor(_BEV_POS_WEIGHTS[:bev_channels], dtype=torch.float32).view(1, bev_channels, 1, 1), persistent=False)
 
-    def forward(
-        self,
-        uve_tokens: torch.Tensor,
-        front_feat: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
-        """Decode semantic BEV + TL/Sign states + 2D front heatmaps from V5 Shared UVE."""
+    def reset_temporal(self) -> None:
+        self.temporal_bev.reset()
+
+    def encode_bev_grid(self, uve_tokens: torch.Tensor) -> torch.Tensor:
+        """Decode single-frame spatial BEV feature grid [B, d_model, Hg, Wg] from UVE tokens."""
         b = uve_tokens.shape[0]
         kv = self.uve_kv_proj(uve_tokens)
         q = self.bev_queries.expand(b, -1, -1)
@@ -135,7 +138,26 @@ class V5SceneGroundingHead(nn.Module):
         q = q + self.mlp1(self.norm_mlp1(q))
         ca2_out, _ = self.ca2(self.norm_q2(q), kv, kv, need_weights=False)
         q = self.norm_out(q + ca2_out)
-        bev_grid = q.transpose(1, 2).reshape(b, -1, self.bev_grid_h, self.bev_grid_w)
+        return q.transpose(1, 2).reshape(b, -1, self.bev_grid_h, self.bev_grid_w)
+
+    def forward(
+        self,
+        uve_tokens: torch.Tensor,
+        front_feat: torch.Tensor,
+        prev_bev_grid: torch.Tensor | None = None,
+        T_curr_from_prev: torch.Tensor | None = None,
+        use_streaming_temporal: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Decode semantic BEV (with optional SE(3) temporal fusion) + TL/Sign states + 2D front heatmaps."""
+        curr_bev = self.encode_bev_grid(uve_tokens)
+        if use_streaming_temporal:
+            fused = self.temporal_bev.step_streaming(curr_bev, T_curr_from_prev=T_curr_from_prev)
+            bev_grid = curr_bev + torch.tanh(self.temporal_gate) * (fused - curr_bev)
+        elif prev_bev_grid is not None and T_curr_from_prev is not None:
+            fused = self.temporal_bev.fuse_pair(prev_bev_grid.to(curr_bev.dtype), curr_bev, T_curr_from_prev)
+            bev_grid = curr_bev + torch.tanh(self.temporal_gate) * (fused - curr_bev)
+        else:
+            bev_grid = curr_bev
         bev_sem_logits = self.bev_decoder(bev_grid)  # [B, 8, 128, 128]
 
         f_map = self.front_refine(front_feat)
@@ -154,6 +176,7 @@ class V5SceneGroundingHead(nn.Module):
         hms = F.interpolate(hms, size=(36, 64), mode="bilinear", align_corners=False)
         return {
             "bev_sem_logits": bev_sem_logits,
+            "bev_feat_grid": bev_grid,
             "tl_logits": tl_logits,
             "tl_dist": tl_dist,
             "sign_logits": sign_logits,

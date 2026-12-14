@@ -1,0 +1,44 @@
+# Driving Policy V5.2 (Kaggle T4 / 2xT4 Free GPU Fine-Tuning for Direction & Temporal BEV)
+# Warm-starts from V5-HD (driving_policy_v5_hd/policy_vla_v5_best.pt) and adds:
+#   1. V4-style SE(3) Temporal BEV Fusion (3 frames: [t-0.4s, t-0.2s, t]) inside V5SceneGroundingHead
+#   2. Direct HD BEV lane/obstacle conditioning (64 BEV tokens) inside System 1 Flow Expert
+#   3. Anisotropic lateral (y=2.5x) + tangent heading + steer + BEV solid-lane/off-road guard losses
+#   4. Full dataset density (frame_stride=1) with FP16 GradScaler for Kaggle T4 16GB
+seed: 42
+run_name: vla-v52-kaggle-direction
+dataset_dir: /kaggle/working/datasets/ue58_v5_dataset
+out_dir: /kaggle/working/checkpoints/driving_policy_v52
+init_from: /kaggle/working/v5hd_init/policy_vla_v5_best.pt
+modal_remote_dir: /driving_policy_v52
+
+model:
+  backbone_name: convnext_tiny                         # Shared UVE vision encoder (6 cameras)
+  pretrained_backbone: false                           # Warm-started from V5-HD checkpoint
+  uve_dim: 256
+  system2_mode: compact                                # Native scratch Transformer (~14.4M params)
+  compact_dim: 384
+  compact_layers: 8
+  compact_heads: 8
+  expert_preset: prod_40m                              # System 1 Flow-Matching Action Expert (~40M params)
+  num_intent_tokens: 16
+  num_waypoints: 16
+  pool_hw: [4, 6]
+  grounding_pool_hw: [9, 16]                           # 6x finer multi-cam spatial tokens for HD BEV
+  grounding_bev_grid: 32                               # 32x32 BEV queries (1.5m/query)
+  enable_scene_grounding: true
+
+training:
+  epochs: 8                                            # Warm-start fine-tune (~4-5h total on Kaggle T4)
+  batch_size: 8                                        # Fits cleanly in Kaggle T4 16GB (~7-9 GB VRAM)
+  grad_accum_steps: 5                                  # Effective batch size = 40
+  lr: 1.2e-4                                           # Gentle warm-start cosine LR
+  backbone_lr_scale: 0.20                              # Backbone fine-tune LR (2.4e-5)
+  weight_decay: 1.5e-2
+  num_workers: 2                                       # Kaggle 2-4 vCPU safe
+  frame_stride: 1                                      # Use 100% of collected frames (~48k frames)
+  temporal_frames: 3                                   # [t-4, t-2, t] (0.4s history window)
+  temporal_step_gap: 2
+  augment: true                                        # Brightness/contrast/gamma jitter
+  precision: fp16                                      # T4 Turing native FP16 + GradScaler
+  grad_clip_norm: 1.0
+  wandb_project: ""

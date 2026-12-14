@@ -14,18 +14,27 @@ import torch
 import yaml
 from torch.utils.data import DataLoader, Dataset
 
-from models.common.geometry import compute_static_camera_rays, load_sensor_rig
+from models.common.geometry import compute_static_camera_rays, load_sensor_rig, relative_pose_se3
 from models.driving_policy.v5_vla import DualSystemVLAPolicy
 from training.finetune_ue58_perception import _decode_jpg_rgb
 
 
 class UE58VLADataset(Dataset):
-    """Frame-level loader over ue58_v5_dataset .npz shards with full BEV/TL/Sign/Ped/Caption supervision."""
+    """Frame/sequence loader over ue58_v5_dataset .npz shards with full BEV/TL/Sign/Ped/Caption supervision."""
 
-    def __init__(self, shard_paths: list[Path], frame_stride: int = 2, augment: bool = False) -> None:
+    def __init__(
+        self,
+        shard_paths: list[Path],
+        frame_stride: int = 2,
+        augment: bool = False,
+        temporal_frames: int = 1,
+        temporal_step_gap: int = 2,
+    ) -> None:
         self.shards: list[dict] = []
         self.index: list[tuple[int, int]] = []
         self.augment = bool(augment)
+        self.temporal_frames = max(1, int(temporal_frames))
+        self.temporal_step_gap = max(1, int(temporal_step_gap))
         stride = max(1, int(frame_stride))
         for sp in shard_paths:
             blob = np.load(sp, allow_pickle=True)
@@ -38,6 +47,11 @@ class UE58VLADataset(Dataset):
             self.shards.append(
                 {
                     "cam_jpgs": blob["cam_jpgs"],
+                    "ego_poses": (
+                        blob["ego_poses"].astype(np.float32)
+                        if "ego_poses" in blob
+                        else np.broadcast_to(np.eye(4, dtype=np.float32), (n, 4, 4)).copy()
+                    ),
                     "ego_speeds": blob["ego_speeds"].astype(np.float32),
                     "routes": blob["routes"].astype(np.float32),
                     "expert_wps_16": (
@@ -71,16 +85,26 @@ class UE58VLADataset(Dataset):
     def __len__(self) -> int:
         return len(self.index)
 
+    def _load_6cam(self, s: dict, frame_i: int, gain: float, bias: float, gamma: float) -> torch.Tensor:
+        cams = np.stack([_decode_jpg_rgb(bytes(s["cam_jpgs"][frame_i, ci])) for ci in range(6)], axis=0)
+        rgb = torch.from_numpy(cams).permute(0, 3, 1, 2).float() / 255.0
+        if self.augment:
+            if abs(gamma - 1.0) > 1e-3:
+                rgb = rgb.clamp(1e-4, 1.0).pow(gamma)
+            rgb = (rgb * gain + bias).clamp_(0.0, 1.0)
+        return rgb
+
     def __getitem__(self, idx: int) -> dict:
         si, fi = self.index[idx]
         s = self.shards[si]
-        cams = np.stack([_decode_jpg_rgb(bytes(s["cam_jpgs"][fi, ci])) for ci in range(6)], axis=0)
-        rgb = torch.from_numpy(cams).permute(0, 3, 1, 2).float() / 255.0
         if self.augment:
-            # Mild photometric jitter (brightness/contrast +-15%) to prevent TL/sign overfitting
             gain = float(torch.empty(1).uniform_(0.85, 1.15).item())
             bias = float(torch.empty(1).uniform_(-0.06, 0.06).item())
-            rgb = (rgb * gain + bias).clamp_(0.0, 1.0)
+            gamma = float(torch.empty(1).uniform_(0.90, 1.10).item())
+        else:
+            gain, bias, gamma = 1.0, 0.0, 1.0
+
+        rgb = self._load_6cam(s, fi, gain, bias, gamma)
         red_tl = 1.0 if int(s["tl_states"][fi]) == 3 else 0.0
         risk = np.array(
             [s["haz_flags"][fi, 0], s["haz_flags"][fi, 1], red_tl, s["stop_flags"][fi]],
@@ -92,7 +116,8 @@ class UE58VLADataset(Dataset):
             bev_t = bev_t / 255.0
         tl_hm_raw = s["tl_hms"][fi] if s["tl_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
         ped_hm_raw = s["ped_hms"][fi] if s["ped_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
-        return {
+
+        item = {
             "rgb_6cam": rgb,
             "route": torch.from_numpy(s["routes"][fi]),
             "ego_speed": torch.tensor(s["ego_speeds"][fi], dtype=torch.float32),
@@ -111,6 +136,15 @@ class UE58VLADataset(Dataset):
             "gt_ped_hm": torch.from_numpy(np.asarray(ped_hm_raw, dtype=np.float32)) / 255.0,
             "scene_caption": str(s["scene_captions"][fi]),
         }
+        if self.temporal_frames > 1:
+            hist_idxs = [max(0, fi - (self.temporal_frames - 1 - k) * self.temporal_step_gap) for k in range(self.temporal_frames)]
+            item["rgb_history"] = torch.stack([self._load_6cam(s, hi, gain, bias, gamma) for hi in hist_idxs[:-1]], dim=0)
+            rel_list = [
+                relative_pose_se3(s["ego_poses"][hist_idxs[k]], s["ego_poses"][hist_idxs[k + 1]])
+                for k in range(len(hist_idxs) - 1)
+            ]
+            item["rel_poses_to_next"] = torch.from_numpy(np.stack(rel_list, axis=0))
+        return item
 
 
 def _sync_dir_to_modal(local_dir: Path, volume_name: str, remote_dir: str) -> None:
@@ -140,8 +174,9 @@ def train_vla_v5(
     modal_sync_every_epochs: int = 2,
     resume: bool = False,
     require_cuda: bool = False,
+    init_from: str | Path | None = None,
 ) -> dict:
-    """Train Driving Policy V5 (Shared UVE + Scene Grounding + System 2 CoT + System 1 Flow)."""
+    """Train Driving Policy V5/V5.2 (Shared UVE + Temporal BEV Grounding + System 2 + System 1 Flow)."""
     with open(config_path, "r", encoding="utf-8") as fp:
         cfg = yaml.safe_load(fp)
 
@@ -158,18 +193,33 @@ def train_vla_v5(
 
     t_cfg = cfg["training"]
     m_cfg = cfg["model"]
+    t_frames = int(t_cfg.get("temporal_frames", 1))
+    t_gap = int(t_cfg.get("temporal_step_gap", 2))
     train_ds = UE58VLADataset(
         train_shards,
         frame_stride=int(t_cfg.get("frame_stride", 2)),
         augment=bool(t_cfg.get("augment", False)),
+        temporal_frames=t_frames,
+        temporal_step_gap=t_gap,
     )
-    val_ds = UE58VLADataset(val_shards, frame_stride=int(t_cfg.get("frame_stride", 2)), augment=False)
+    val_ds = UE58VLADataset(
+        val_shards,
+        frame_stride=int(t_cfg.get("frame_stride", 2)),
+        augment=False,
+        temporal_frames=t_frames,
+        temporal_step_gap=t_gap,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if require_cuda and device.type != "cuda":
         raise RuntimeError(f"CUDA required (--require-cuda), but torch {torch.__version__} reported no CUDA device.")
     use_amp = device.type == "cuda"
-    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    req_prec = str(t_cfg.get("precision", "bf16")).lower()
+    if use_amp and req_prec == "bf16" and torch.cuda.is_bf16_supported():
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and amp_dtype == torch.float16)
 
     train_loader = DataLoader(
         train_ds,
@@ -197,7 +247,7 @@ def train_vla_v5(
         expert_preset=str(m_cfg.get("expert_preset", "prod_40m")),
         num_intent_tokens=int(m_cfg.get("num_intent_tokens", 16)),
         num_waypoints=int(m_cfg.get("num_waypoints", 16)),
-        pretrained_backbone=bool(m_cfg.get("pretrained_backbone", True)) and use_amp,
+        pretrained_backbone=bool(m_cfg.get("pretrained_backbone", True)) and use_amp and not bool(init_from),
         stub_vlm=stub_vlm,
         pool_hw=tuple(m_cfg.get("pool_hw", [4, 6])),  # type: ignore[arg-type]
         enable_scene_grounding=bool(m_cfg.get("enable_scene_grounding", True)),
@@ -212,10 +262,16 @@ def train_vla_v5(
             else None
         ),
     ).to(device)
+    init_src = init_from or cfg.get("init_from")
+    if init_src and Path(init_src).is_file():
+        iblob = torch.load(init_src, map_location=device, weights_only=False)
+        isd = iblob["model"] if isinstance(iblob, dict) and "model" in iblob else iblob
+        missing, unexpected = model.load_state_dict(isd, strict=False)
+        print(f"[VLA V5] Warm-started from {init_src} (new_params={len(missing)}, unexpected={len(unexpected)})", flush=True)
     modal_remote_dir = str(cfg.get("modal_remote_dir", "/driving_policy_v5"))
     n_tot = sum(p.numel() for p in model.parameters()) / 1e6
     n_trn = sum(p.numel() for p in model.parameters() if p.requires_grad) / 1e6
-    print(f"[VLA V5] system2_mode={model.system2_mode} params_total={n_tot:.1f}M params_trainable={n_trn:.1f}M remote={modal_remote_dir}", flush=True)
+    print(f"[VLA V5] system2_mode={model.system2_mode} temporal_frames={t_frames} amp={amp_dtype} params_total={n_tot:.1f}M params_trainable={n_trn:.1f}M remote={modal_remote_dir}", flush=True)
 
     base_lr = float(t_cfg.get("lr", 2.0e-4))
     bb_params = list(model.uve.parameters())
@@ -267,12 +323,14 @@ def train_vla_v5(
         t0 = time.perf_counter()
         model.train()
         tr_loss = 0.0
-        win_l = win_wp = win_ctrl = win_gnd = win_cap = 0.0
+        win_l = win_wp = win_ctrl = win_gnd = win_lat = 0.0
         win_n = 0
         steps = 0
         step_t0 = time.perf_counter()
         opt.zero_grad(set_to_none=True)
         for batch in train_loader:
+            rgb_hist_t = batch["rgb_history"].to(device, non_blocking=True) if "rgb_history" in batch else None
+            rel_pose_t = batch["rel_poses_to_next"].to(device, non_blocking=True) if "rel_poses_to_next" in batch else None
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 loss, stats = model.compute_loss(
                     rgb_6cam=batch["rgb_6cam"].to(device, non_blocking=True),
@@ -293,14 +351,18 @@ def train_vla_v5(
                     gt_sign_dist=batch["gt_sign_dist"].to(device, non_blocking=True),
                     gt_tl_hm=batch["gt_tl_hm"].to(device, non_blocking=True),
                     gt_ped_hm=batch["gt_ped_hm"].to(device, non_blocking=True),
+                    rgb_history=rgb_hist_t,
+                    rel_poses_to_next=rel_pose_t,
                 )
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss in VLA V5 ep={ep} step={steps + 1}: {stats}")
-            (loss / float(grad_accum)).backward()
+            scaler.scale(loss / float(grad_accum)).backward()
             steps += 1
             if steps % grad_accum == 0 or steps == n_batches:
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(t_cfg.get("grad_clip_norm", 1.0)))
-                opt.step()
+                scaler.step(opt)
+                scaler.update()
                 sched.step()
                 opt.zero_grad(set_to_none=True)
             tr_loss += stats["total"]
@@ -308,7 +370,7 @@ def train_vla_v5(
             win_wp += stats.get("flow_wp", 0.0)
             win_ctrl += stats.get("flow_ctrl", 0.0)
             win_gnd += stats.get("ground_total", 0.0)
-            win_cap += stats.get("caption", 0.0)
+            win_lat += stats.get("lat_wp", 0.0)
             win_n += 1
 
             if steps in (1, 25, 50) or steps % 100 == 0:
@@ -317,17 +379,18 @@ def train_vla_v5(
                 d_n = max(1, win_n)
                 print(
                     f"[VLA V5 Ep {ep}/{epochs} Step {steps}/{n_batches}] "
-                    f"loss={win_l / d_n:.4f} wp={win_wp / d_n:.4f} ctrl={win_ctrl / d_n:.4f} "
-                    f"gnd={win_gnd / d_n:.4f} cap={win_cap / d_n:.4f} step_s={dt_s:.2f} vram={vram_gb:.1f}GB",
+                    f"loss={win_l / d_n:.4f} wp={win_wp / d_n:.4f} lat={win_lat / d_n:.4f} "
+                    f"ctrl={win_ctrl / d_n:.4f} gnd={win_gnd / d_n:.4f} step_s={dt_s:.2f} vram={vram_gb:.1f}GB",
                     flush=True,
                 )
-                win_l = win_wp = win_ctrl = win_gnd = win_cap = 0.0
+                win_l = win_wp = win_ctrl = win_gnd = win_lat = 0.0
                 win_n = 0
                 step_t0 = time.perf_counter()
 
         model.eval()
         v_loss = 0.0
         v_steps = 0
+        wp_ade_sum = lat_err_sum = steer_mae_sum = 0.0
         tl_ok = tl_tot = red_tp = red_fp = red_fn = sign_ok = sign_tot = stop_tp = stop_tot = 0
         solid_inter = solid_union = veh_inter = veh_union = ped_inter = ped_union = cw_inter = cw_union = 0.0
         with torch.no_grad():
@@ -336,17 +399,24 @@ def train_vla_v5(
                 bev_v = batch["gt_bev_sem"].to(device, non_blocking=True)
                 tl_v = batch["gt_tl_state"].to(device, non_blocking=True)
                 sg_v = batch["gt_sign_state"].to(device, non_blocking=True)
+                gt_wps_v = batch["gt_wps"].to(device, non_blocking=True)
+                gt_ctrl_v = batch["gt_controls"].to(device, non_blocking=True)
+                route_v = batch["route"].to(device, non_blocking=True)
+                spd_v = batch["ego_speed"].to(device, non_blocking=True)
+                nav_v = batch["nav_id"].to(device, non_blocking=True)
+                rgb_hist_v = batch["rgb_history"].to(device, non_blocking=True) if "rgb_history" in batch else None
+                rel_pose_v = batch["rel_poses_to_next"].to(device, non_blocking=True) if "rel_poses_to_next" in batch else None
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     _, v_stats = model.compute_loss(
                         rgb_6cam=rgb_v,
-                        gt_waypoints=batch["gt_wps"].to(device, non_blocking=True),
-                        gt_controls=batch["gt_controls"].to(device, non_blocking=True),
+                        gt_waypoints=gt_wps_v,
+                        gt_controls=gt_ctrl_v,
                         gt_speed=batch["gt_speed"].to(device, non_blocking=True),
                         gt_stop=batch["gt_stop"].to(device, non_blocking=True),
-                        route_waypoints=batch["route"].to(device, non_blocking=True),
-                        ego_speed=batch["ego_speed"].to(device, non_blocking=True),
+                        route_waypoints=route_v,
+                        ego_speed=spd_v,
                         cam_rays=rays,
-                        nav_command_ids=batch["nav_id"].to(device, non_blocking=True),
+                        nav_command_ids=nav_v,
                         gt_risk=batch["gt_risk"].to(device, non_blocking=True),
                         gt_bev_sem=bev_v,
                         gt_tl_state=tl_v,
@@ -355,11 +425,29 @@ def train_vla_v5(
                         gt_sign_dist=batch["gt_sign_dist"].to(device, non_blocking=True),
                         gt_tl_hm=batch["gt_tl_hm"].to(device, non_blocking=True),
                         gt_ped_hm=batch["gt_ped_hm"].to(device, non_blocking=True),
+                        rgb_history=rgb_hist_v,
+                        rel_poses_to_next=rel_pose_v,
                     )
+                    u_tok, u_feats = model.extract_uve_tokens(rgb_v, cam_rays=rays, return_feats=True)
+                    s2_v = model.system2(u_tok, nav_command_ids=nav_v)
+                    bev_tok_v = None
                     if model.grounding is not None:
-                        u_tok, u_feats = model.extract_uve_tokens(rgb_v, cam_rays=rays, return_feats=True)
+                        prev_b = None
+                        t_last = None
+                        if rgb_hist_v is not None and rel_pose_v is not None and rgb_hist_v.shape[1] > 0:
+                            for ti in range(rgb_hist_v.shape[1]):
+                                h_t, h_f = model.extract_uve_tokens(rgb_hist_v[:, ti], cam_rays=rays, return_feats=True)
+                                hg_t = model.extract_grounding_tokens(h_t, h_f, cam_rays=rays)
+                                ch = model.grounding.encode_bev_grid(hg_t)
+                                if prev_b is None:
+                                    prev_b = ch
+                                else:
+                                    fh = model.grounding.temporal_bev.fuse_pair(prev_b, ch, rel_pose_v[:, ti - 1])
+                                    prev_b = ch + torch.tanh(model.grounding.temporal_gate) * (fh - ch)
+                            t_last = rel_pose_v[:, -1]
                         g_tok = model.extract_grounding_tokens(u_tok, u_feats, cam_rays=rays)
-                        gp = model.grounding(g_tok, u_feats[:, 0])
+                        gp = model.grounding(g_tok, u_feats[:, 0], prev_bev_grid=prev_b, T_curr_from_prev=t_last)
+                        bev_tok_v = model._pool_bev_tokens(gp["bev_feat_grid"])
                         tl_pred = gp["tl_logits"].argmax(dim=-1)
                         tl_ok += int((tl_pred == tl_v).sum().item())
                         tl_tot += int(tl_v.numel())
@@ -387,6 +475,18 @@ def train_vla_v5(
                         solid_union += float((bev_p[:, 6] | bev_gt_b[:, 6]).sum().item())
                         cw_inter += float((bev_p[:, 7] & bev_gt_b[:, 7]).sum().item())
                         cw_union += float((bev_p[:, 7] | bev_gt_b[:, 7]).sum().item())
+                    act_v = model.system1.sample_actions(
+                        uve_tokens=u_tok,
+                        intent_latents=s2_v["intent_latents"],
+                        route_waypoints=route_v,
+                        ego_speed=spd_v,
+                        num_steps=2,
+                        deterministic=True,
+                        bev_tokens=bev_tok_v,
+                    )
+                    wp_ade_sum += float((act_v["waypoints"].float() - gt_wps_v.float()).norm(dim=-1).mean().item())
+                    lat_err_sum += float((act_v["waypoints"].float()[..., 1] - gt_wps_v.float()[..., 1]).abs().mean().item())
+                    steer_mae_sum += float((act_v["steer"].float() - gt_ctrl_v[:, 0].float()).abs().mean().item())
                 v_loss += v_stats["total"]
                 v_steps += 1
 
@@ -394,6 +494,9 @@ def train_vla_v5(
             "epoch": ep,
             "train_loss": round(tr_loss / max(1, steps), 4),
             "val_loss": round(v_loss / max(1, v_steps), 4),
+            "val_wp_ade": round(wp_ade_sum / max(1, v_steps), 4),
+            "val_lat_err_m": round(lat_err_sum / max(1, v_steps), 4),
+            "val_steer_mae": round(steer_mae_sum / max(1, v_steps), 4),
             "val_tl_acc": round(tl_ok / max(1, tl_tot), 4),
             "val_red_rec": round(red_tp / max(1, red_tp + red_fn), 4) if (red_tp + red_fn) > 0 else -1.0,
             "val_red_prec": round(red_tp / max(1, red_tp + red_fp), 4) if (red_tp + red_fp) > 0 else -1.0,
@@ -448,6 +551,7 @@ def main() -> None:
     parser.add_argument("--config", default="configs/train_policy_v5_vla.yaml")
     parser.add_argument("--dataset-dir", default="")
     parser.add_argument("--out-dir", default="")
+    parser.add_argument("--init-from", default="")
     parser.add_argument("--modal-ckpt-vol", default="")
     parser.add_argument("--modal-sync-every-epochs", type=int, default=2)
     parser.add_argument("--resume", action="store_true")
@@ -463,6 +567,7 @@ def main() -> None:
         modal_sync_every_epochs=args.modal_sync_every_epochs,
         resume=args.resume,
         require_cuda=args.require_cuda,
+        init_from=args.init_from or None,
     )
     print("VLA V5 TRAIN DONE:", {k: v for k, v in res.items() if k != "history"}, flush=True)
 

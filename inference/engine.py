@@ -255,6 +255,7 @@ class AutonomousDrivingEngine:
         if self.vla_v2 is not None:
             return self._step_control_vla_v2(
                 rgb_6cam=rgb_6cam,
+                ego_pose_4x4=ego_pose_4x4,
                 route_waypoints=route_waypoints,
                 ego_speed=ego_speed,
                 calibs=calibs,
@@ -410,8 +411,9 @@ class AutonomousDrivingEngine:
         ego_speed: float,
         calibs: list[CameraCalibration],
         nav_command: int = 4,
+        ego_pose_4x4: np.ndarray | None = None,
     ) -> dict:
-        """Execute V2 Dual-System VLA (Shared UVE + Qwen2.5-3B LoRA + System 1 Flow Expert)."""
+        """Execute V2/V5 Dual-System VLA (Shared UVE + Temporal BEV Grounding + System 2 + System 1 Flow Expert)."""
         assert self.vla_v2 is not None
         t0 = time.perf_counter()
         if self._vla_rays is None:
@@ -421,6 +423,13 @@ class AutonomousDrivingEngine:
         speed_t = torch.tensor([float(ego_speed)], device=self.device, dtype=torch.float32)
         nav_map = {1: 1, 2: 2, 3: 3, 4: 0, 5: 4, 6: 5}
         nav_id = torch.tensor([nav_map.get(int(nav_command), 0)], device=self.device, dtype=torch.long)
+
+        T_rel = None
+        if ego_pose_4x4 is not None:
+            if self._prev_pose is not None:
+                T_np = relative_pose_se3(self._prev_pose, ego_pose_4x4)
+                T_rel = torch.from_numpy(T_np).unsqueeze(0).to(self.device)
+            self._prev_pose = ego_pose_4x4.copy()
 
         with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_bf16 or self.use_fp16):
             out = self.vla_v2.step(
@@ -432,6 +441,7 @@ class AutonomousDrivingEngine:
                 step_idx=self._vla_step_idx,
                 s2_period=3,
                 num_flow_steps=2,
+                T_curr_from_prev=T_rel,
             )
         self._vla_step_idx += 1
         self._last_uve_feats = out["uve_tokens"].detach()
@@ -480,8 +490,8 @@ class AutonomousDrivingEngine:
             stop_prob = safe.stop_prob
             reason = safe.reason
             min_haz = safe.min_hazard_dist_m
-            if reason != "CLEAR":
-                brake = max(brake, 0.75 if stop_prob >= 0.7 else 0.4)
+            if reason != "CLEAR" and (stop_prob >= 0.65 or tgt_speed < 1.0):
+                brake = max(brake, 0.75 if stop_prob >= 0.70 else 0.40)
                 throttle = 0.0 if brake > 0.2 else throttle
         else:
             bev_probs = None
