@@ -335,12 +335,12 @@ def generate_v5_videos(
         print(f"[V5-HD Reel] Loaded GeoFlow V5.1 Sharp from {geoflow_ckpt} (gentle +-14deg orbital + 3D Tesla overlay)", flush=True)
 
     scenarios = [
-        ("Town10HD", 0, 24, 10, 0, "Urban Avenue & Signalized Traffic"),
-        ("Town15", 1, 20, 10, 0, "Roundabout & Curved Road Cruise"),
-        ("Town10HD", 2, 22, 12, 1, "Cloudy Intersection & Pedestrians"),
-        ("Town15", 3, 18, 8, 2, "Sunset Highway & Oncoming Lanes"),
-        ("Town10HD", 4, 24, 14, 0, "Downtown Multi-Lane & Crosswalks"),
-        ("Town15", 5, 20, 10, 3, "Wet Pavement & Junction Navigation"),
+        ("Town10HD", 14, 34, 16, 0, "Dense City Traffic & Signalized Turns"),
+        ("Town15", 29, 26, 12, 2, "Cloudy Sunset Roundabout & Merge"),
+        ("Town10HD", 43, 30, 22, 1, "Soft Rain Crosswalk & Pedestrians"),
+        ("Town15", 57, 28, 10, 3, "Wet Multi-Lane Boulevard & Curves"),
+        ("Town10HD", 71, 36, 18, 2, "Sunset Downtown Car Following & Stops"),
+        ("Town15", 88, 24, 14, 0, "Suburban Arterial & Junction Navigation"),
     ]
 
     showcase_raw = out_dir / "_v5_showcase_raw.mp4"

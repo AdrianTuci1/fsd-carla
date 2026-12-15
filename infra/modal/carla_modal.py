@@ -750,23 +750,25 @@ def run_v5_eval_and_reel() -> dict:
     from eval.carla_v5_reel import generate_v5_videos
     from sim.carla_env import CarlaServerProcess
 
-    pol_ckpt = Path("/checkpoints/driving_policy_v5_hd/policy_vla_v5_best.pt")
+    pol_ckpt = Path("/checkpoints/driving_policy_v52/policy_vla_v5_last.pt")
+    if not pol_ckpt.is_file():
+        pol_ckpt = Path("/checkpoints/driving_policy_v52/policy_vla_v5_best.pt")
+    if not pol_ckpt.is_file():
+        pol_ckpt = Path("/checkpoints/driving_policy_v5_hd/policy_vla_v5_best.pt")
     if not pol_ckpt.is_file():
         pol_ckpt = Path("/checkpoints/driving_policy_v5_compact/policy_vla_v5_best.pt")
     if not pol_ckpt.is_file():
-        pol_ckpt = Path("/checkpoints/driving_policy_v5/policy_vla_v5_best.pt")
-    if not pol_ckpt.is_file():
-        raise FileNotFoundError(f"Missing V5-HD policy checkpoint: {pol_ckpt}")
+        raise FileNotFoundError(f"Missing V5.2/V5-HD policy checkpoint: {pol_ckpt}")
 
-    # Use GeoFlow V5.1 Sharp (~1.2 GB VRAM) + 3D Tesla Overlay alongside V5-HD Explainable AI (~0.35 GB VRAM)
+    # Use GeoFlow V5.1 Sharp (~1.2 GB VRAM) + 3D Tesla Overlay alongside V5.2 Temporal BEV XAI
     rv_ckpt: Path | None = None
     geoflow_ckpt: Path | None = Path("/checkpoints/reality_view_geoflow_v51/reality_geoflow_best.pt")
     if not geoflow_ckpt.is_file():
         geoflow_ckpt = None
 
-    print(f"[V5-HD Eval & Reel] Policy={pol_ckpt} | GeoFlow={geoflow_ckpt}", flush=True)
+    print(f"[V5.2 Eval & Reel] Policy={pol_ckpt} | GeoFlow={geoflow_ckpt}", flush=True)
     with CarlaServerProcess(port=2000, quality_level=None, startup_timeout_s=150.0):
-        res = generate_v5_videos(pol_ckpt, rv_ckpt, geoflow_ckpt=geoflow_ckpt, output_dir="/checkpoints/v5_hd_geoflow_reel")
+        res = generate_v5_videos(pol_ckpt, rv_ckpt, geoflow_ckpt=geoflow_ckpt, output_dir="/checkpoints/v52_geoflow_reel")
     ckpt_vol.commit()
     return res
 
