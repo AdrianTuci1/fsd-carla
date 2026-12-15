@@ -184,7 +184,21 @@ class AutonomousDrivingEngine:
         active_vla_ckpt = vla_v5_ckpt or vla_v2_ckpt
         if active_vla_ckpt and Path(active_vla_ckpt).is_file():
             vla_blob = torch.load(active_vla_ckpt, map_location=self.device, weights_only=False)
+            vla_sd = vla_blob["model"] if isinstance(vla_blob, dict) and "model" in vla_blob else vla_blob
             vla_cfg = (vla_blob.get("config") or {}).get("model", {}) if isinstance(vla_blob, dict) else {}
+            if not vla_cfg:
+                best_sib = Path(active_vla_ckpt).with_name("policy_vla_v5_best.pt")
+                if best_sib.is_file():
+                    sib_blob = torch.load(best_sib, map_location="cpu", weights_only=False)
+                    vla_cfg = (sib_blob.get("config") or {}).get("model", {}) if isinstance(sib_blob, dict) else {}
+            if not vla_cfg and isinstance(vla_sd, dict):
+                inferred_bev = 32 if ("grounding.bev_queries" in vla_sd and vla_sd["grounding.bev_queries"].shape[1] >= 1024) else 16
+                inferred_s2 = "compact" if ("system2.intent_queries" in vla_sd and vla_sd["system2.intent_queries"].shape[-1] == 384) else "vlm"
+                vla_cfg = {
+                    "system2_mode": inferred_s2,
+                    "grounding_bev_grid": inferred_bev,
+                    "grounding_pool_hw": [9, 16] if inferred_bev >= 32 else None,
+                }
             self.vla_v2 = DualSystemVLAPolicy(
                 backbone_name=str(vla_cfg.get("backbone_name", "convnext_tiny")),
                 uve_dim=int(vla_cfg.get("uve_dim", 256)),
@@ -207,7 +221,6 @@ class AutonomousDrivingEngine:
                     else None
                 ),
             ).to(self.device).eval()
-            vla_sd = vla_blob["model"] if isinstance(vla_blob, dict) and "model" in vla_blob else vla_blob
             self.vla_v2.load_state_dict(vla_sd, strict=False)
 
     def _load_prefixed(self, state: dict[str, torch.Tensor]) -> None:

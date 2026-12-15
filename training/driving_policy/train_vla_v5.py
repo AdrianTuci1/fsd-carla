@@ -556,6 +556,7 @@ def train_vla_v5(
         torch.save(
             {
                 "model": model.state_dict(),
+                "config": cfg,
                 "opt": opt.state_dict(),
                 "sched": sched.state_dict(),
                 "best_val_loss": best_val,
