@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import json
 import math
 import subprocess
@@ -20,7 +21,7 @@ from training.finetune_ue58_perception import _decode_jpg_rgb
 
 
 class UE58VLADataset(Dataset):
-    """Frame/sequence loader over ue58_v5_dataset .npz shards with full BEV/TL/Sign/Ped/Caption supervision."""
+    """Frame/sequence loader over ue58_v5_dataset .npz shards with LRU disk caching (< 3 GB RAM)."""
 
     def __init__(
         self,
@@ -29,64 +30,81 @@ class UE58VLADataset(Dataset):
         augment: bool = False,
         temporal_frames: int = 1,
         temporal_step_gap: int = 2,
+        max_open_shards: int = 12,
     ) -> None:
         self.shards: list[dict] = []
         self.index: list[tuple[int, int]] = []
         self.augment = bool(augment)
         self.temporal_frames = max(1, int(temporal_frames))
         self.temporal_step_gap = max(1, int(temporal_step_gap))
+        self.max_open_shards = max(2, int(max_open_shards))
+        self._npz_cache: OrderedDict[int, dict] = OrderedDict()
         stride = max(1, int(frame_stride))
         for sp in shard_paths:
-            blob = np.load(sp, allow_pickle=True)
-            n = int(blob["ego_speeds"].shape[0])
-            caps = (
-                [str(c) for c in blob["scene_captions"]]
-                if "scene_captions" in blob
-                else [""] * n
-            )
-            self.shards.append(
-                {
-                    "cam_jpgs": blob["cam_jpgs"],
-                    "ego_poses": (
-                        blob["ego_poses"].astype(np.float32)
-                        if "ego_poses" in blob
-                        else np.broadcast_to(np.eye(4, dtype=np.float32), (n, 4, 4)).copy()
-                    ),
-                    "ego_speeds": blob["ego_speeds"].astype(np.float32),
-                    "routes": blob["routes"].astype(np.float32),
-                    "expert_wps_16": (
-                        blob["expert_wps_16"].astype(np.float32)
-                        if "expert_wps_16" in blob
-                        else np.repeat(blob["expert_wps"].astype(np.float32), 2, axis=1)
-                    ),
-                    "expert_controls": (
-                        blob["expert_controls"].astype(np.float32)
-                        if "expert_controls" in blob
-                        else np.zeros((n, 3), dtype=np.float32)
-                    ),
-                    "tgt_speeds": blob["tgt_speeds"].astype(np.float32),
-                    "stop_flags": blob["stop_flags"].astype(np.float32),
-                    "nav_ids": blob["nav_ids"].astype(np.int64) if "nav_ids" in blob else np.zeros(n, dtype=np.int64),
-                    "haz_flags": blob["haz_flags"].astype(np.float32) if "haz_flags" in blob else np.zeros((n, 2), dtype=np.float32),
-                    "tl_states": blob["tl_states"].astype(np.int64) if "tl_states" in blob else np.zeros(n, dtype=np.int64),
-                    "tl_dists": blob["tl_dists"].astype(np.float32) if "tl_dists" in blob else np.full(n, -1.0, dtype=np.float32),
-                    "sign_states": blob["sign_states"].astype(np.int64) if "sign_states" in blob else np.zeros(n, dtype=np.int64),
-                    "sign_dists": blob["sign_dists"].astype(np.float32) if "sign_dists" in blob else np.full(n, -1.0, dtype=np.float32),
-                    "bev_sems": blob["bev_sems"] if "bev_sems" in blob else None,
-                    "tl_hms": blob["tl_hms"] if "tl_hms" in blob else None,
-                    "ped_hms": blob["ped_hms"] if "ped_hms" in blob else None,
-                    "scene_captions": caps,
-                }
-            )
+            with np.load(sp, allow_pickle=True) as blob:
+                n = int(blob["ego_speeds"].shape[0])
+                caps = (
+                    [str(c) for c in blob["scene_captions"]]
+                    if "scene_captions" in blob
+                    else [""] * n
+                )
+                self.shards.append(
+                    {
+                        "path": sp,
+                        "ego_poses": (
+                            blob["ego_poses"].astype(np.float32)
+                            if "ego_poses" in blob
+                            else np.broadcast_to(np.eye(4, dtype=np.float32), (n, 4, 4)).copy()
+                        ),
+                        "ego_speeds": blob["ego_speeds"].astype(np.float32),
+                        "routes": blob["routes"].astype(np.float32),
+                        "expert_wps_16": (
+                            blob["expert_wps_16"].astype(np.float32)
+                            if "expert_wps_16" in blob
+                            else np.repeat(blob["expert_wps"].astype(np.float32), 2, axis=1)
+                        ),
+                        "expert_controls": (
+                            blob["expert_controls"].astype(np.float32)
+                            if "expert_controls" in blob
+                            else np.zeros((n, 3), dtype=np.float32)
+                        ),
+                        "tgt_speeds": blob["tgt_speeds"].astype(np.float32),
+                        "stop_flags": blob["stop_flags"].astype(np.float32),
+                        "nav_ids": blob["nav_ids"].astype(np.int64) if "nav_ids" in blob else np.zeros(n, dtype=np.int64),
+                        "haz_flags": blob["haz_flags"].astype(np.float32) if "haz_flags" in blob else np.zeros((n, 2), dtype=np.float32),
+                        "tl_states": blob["tl_states"].astype(np.int64) if "tl_states" in blob else np.zeros(n, dtype=np.int64),
+                        "tl_dists": blob["tl_dists"].astype(np.float32) if "tl_dists" in blob else np.full(n, -1.0, dtype=np.float32),
+                        "sign_states": blob["sign_states"].astype(np.int64) if "sign_states" in blob else np.zeros(n, dtype=np.int64),
+                        "sign_dists": blob["sign_dists"].astype(np.float32) if "sign_dists" in blob else np.full(n, -1.0, dtype=np.float32),
+                        "scene_captions": caps,
+                    }
+                )
             si = len(self.shards) - 1
             for fi in range(0, n, stride):
                 self.index.append((si, fi))
 
+    def _get_heavy(self, si: int) -> dict:
+        if si in self._npz_cache:
+            self._npz_cache.move_to_end(si)
+            return self._npz_cache[si]
+        sp = self.shards[si]["path"]
+        with np.load(sp, allow_pickle=True) as blob:
+            heavy = {
+                "cam_jpgs": blob["cam_jpgs"],
+                "bev_sems": blob["bev_sems"] if "bev_sems" in blob else None,
+                "tl_hms": blob["tl_hms"] if "tl_hms" in blob else None,
+                "ped_hms": blob["ped_hms"] if "ped_hms" in blob else None,
+            }
+        self._npz_cache[si] = heavy
+        if len(self._npz_cache) > self.max_open_shards:
+            self._npz_cache.popitem(last=False)
+        return heavy
+
     def __len__(self) -> int:
         return len(self.index)
 
-    def _load_6cam(self, s: dict, frame_i: int, gain: float, bias: float, gamma: float) -> torch.Tensor:
-        cams = np.stack([_decode_jpg_rgb(bytes(s["cam_jpgs"][frame_i, ci])) for ci in range(6)], axis=0)
+    def _load_6cam(self, heavy: dict, frame_i: int, gain: float, bias: float, gamma: float) -> torch.Tensor:
+        cams = np.stack([_decode_jpg_rgb(bytes(heavy["cam_jpgs"][frame_i, ci])) for ci in range(6)], axis=0)
         rgb = torch.from_numpy(cams).permute(0, 3, 1, 2).float() / 255.0
         if self.augment:
             if abs(gamma - 1.0) > 1e-3:
@@ -97,6 +115,7 @@ class UE58VLADataset(Dataset):
     def __getitem__(self, idx: int) -> dict:
         si, fi = self.index[idx]
         s = self.shards[si]
+        heavy = self._get_heavy(si)
         if self.augment:
             gain = float(torch.empty(1).uniform_(0.85, 1.15).item())
             bias = float(torch.empty(1).uniform_(-0.06, 0.06).item())
@@ -104,18 +123,18 @@ class UE58VLADataset(Dataset):
         else:
             gain, bias, gamma = 1.0, 0.0, 1.0
 
-        rgb = self._load_6cam(s, fi, gain, bias, gamma)
+        rgb = self._load_6cam(heavy, fi, gain, bias, gamma)
         red_tl = 1.0 if int(s["tl_states"][fi]) == 3 else 0.0
         risk = np.array(
             [s["haz_flags"][fi, 0], s["haz_flags"][fi, 1], red_tl, s["stop_flags"][fi]],
             dtype=np.float32,
         )
-        bev_raw = s["bev_sems"][fi] if s["bev_sems"] is not None else np.zeros((8, 128, 128), dtype=np.float32)
+        bev_raw = heavy["bev_sems"][fi] if heavy["bev_sems"] is not None else np.zeros((8, 128, 128), dtype=np.float32)
         bev_t = torch.from_numpy(np.asarray(bev_raw, dtype=np.float32))
         if float(bev_t.max()) > 1.5:
             bev_t = bev_t / 255.0
-        tl_hm_raw = s["tl_hms"][fi] if s["tl_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
-        ped_hm_raw = s["ped_hms"][fi] if s["ped_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
+        tl_hm_raw = heavy["tl_hms"][fi] if heavy["tl_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
+        ped_hm_raw = heavy["ped_hms"][fi] if heavy["ped_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
 
         item = {
             "rgb_6cam": rgb,
@@ -138,7 +157,7 @@ class UE58VLADataset(Dataset):
         }
         if self.temporal_frames > 1:
             hist_idxs = [max(0, fi - (self.temporal_frames - 1 - k) * self.temporal_step_gap) for k in range(self.temporal_frames)]
-            item["rgb_history"] = torch.stack([self._load_6cam(s, hi, gain, bias, gamma) for hi in hist_idxs[:-1]], dim=0)
+            item["rgb_history"] = torch.stack([self._load_6cam(heavy, hi, gain, bias, gamma) for hi in hist_idxs[:-1]], dim=0)
             rel_list = [
                 relative_pose_se3(s["ego_poses"][hist_idxs[k]], s["ego_poses"][hist_idxs[k + 1]])
                 for k in range(len(hist_idxs) - 1)
