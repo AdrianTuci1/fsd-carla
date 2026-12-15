@@ -402,6 +402,19 @@ def train_vla_v5(
                     f"ctrl={win_ctrl / d_n:.4f} gnd={win_gnd / d_n:.4f} step_s={dt_s:.2f} vram={vram_gb:.1f}GB",
                     flush=True,
                 )
+                if wb_proj:
+                    import wandb
+
+                    wandb.log(
+                        {
+                            "vla_v5_step/loss": win_l / d_n,
+                            "vla_v5_step/flow_wp": win_wp / d_n,
+                            "vla_v5_step/lat_wp": win_lat / d_n,
+                            "vla_v5_step/flow_ctrl": win_ctrl / d_n,
+                            "vla_v5_step/ground": win_gnd / d_n,
+                            "vla_v5_step/epoch": ep + steps / float(n_batches),
+                        }
+                    )
                 win_l = win_wp = win_ctrl = win_gnd = win_lat = 0.0
                 win_n = 0
                 step_t0 = time.perf_counter()
