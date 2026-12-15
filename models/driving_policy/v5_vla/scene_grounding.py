@@ -32,15 +32,123 @@ _BEV_CHANNEL_WEIGHTS = (2.00, 2.50, 2.00, 0.80, 2.00, 2.20, 3.00, 2.20)
 _BEV_POS_WEIGHTS = (4.50, 6.00, 4.50, 1.00, 5.00, 3.00, 4.50, 4.00)
 
 
-class V5SceneGroundingHead(nn.Module):
-    """Native V5 explainable perception directly on Shared UVE (no separate V4 backbone).
+class LSS3DBEVLifter(nn.Module):
+    """Depth-Supervised Lift-Splat-Shoot (LSS) 3D-to-BEV geometric feature lifter."""
 
-    Supervises V5's Shared UVE to explicitly encode:
-      - 8-channel 128x128 semantic BEV (vehicle, pedestrian, obstacle, drivable, construction, lane_dashed, lane_solid, crosswalk)
-      - Traffic light state (4-class) + distance (m) + front-camera 2D TL heatmap (36x64)
-      - Traffic sign state (5-class) + distance (m)
-      - Front-camera 2D pedestrian localization heatmap (36x64)
-    """
+    def __init__(
+        self,
+        in_dim: int = 256,
+        d_model: int = 256,
+        bev_grid_h: int = 32,
+        bev_grid_w: int = 32,
+        num_depth_bins: int = 32,
+        d_min: float = 2.0,
+        d_max: float = 50.0,
+        lss_hw: tuple[int, int] = (18, 32),
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.bev_grid_h = int(bev_grid_h)
+        self.bev_grid_w = int(bev_grid_w)
+        self.num_depth_bins = int(num_depth_bins)
+        self.d_min = float(d_min)
+        self.d_max = float(d_max)
+        self.lss_hw = (int(lss_hw[0]), int(lss_hw[1]))
+
+        self.depth_head = nn.Sequential(
+            nn.Conv2d(in_dim, 128, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, 128),
+            nn.GELU(),
+            nn.Conv2d(128, self.num_depth_bins, kernel_size=1),
+        )
+        self.ctx_proj = nn.Sequential(
+            nn.Conv2d(in_dim, d_model, kernel_size=1, bias=False),
+            nn.GroupNorm(8, d_model),
+            nn.GELU(),
+        )
+        self.bev_refine = nn.Sequential(
+            nn.Conv2d(d_model, d_model, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, d_model),
+            nn.GELU(),
+        )
+        self.lss_gate = nn.Parameter(torch.zeros(1))
+        self.register_buffer("depth_bins", torch.linspace(d_min, d_max, num_depth_bins), persistent=False)
+        self._cached_src_idx: torch.Tensor | None = None
+        self._cached_bev_idx: torch.Tensor | None = None
+        self._cached_key: tuple | None = None
+
+    @torch.no_grad()
+    def _get_splat_indices(self, cam_rays: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        hf, wf = self.lss_hw
+        key = (str(cam_rays.device), hf, wf, self.bev_grid_h, self.bev_grid_w)
+        if self._cached_key == key and self._cached_src_idx is not None and self._cached_bev_idx is not None:
+            return self._cached_src_idx, self._cached_bev_idx
+
+        r = cam_rays.float()
+        if r.shape[1:3] != (hf, wf):
+            r = F.interpolate(r.permute(0, 3, 1, 2), size=(hf, wf), mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
+        origins = r[..., :3]  # [6, Hf, Wf, 3]
+        dirs = r[..., 3:6]
+        dirs = dirs / dirs.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        db = self.depth_bins.to(device=r.device, dtype=torch.float32).view(1, 1, 1, -1, 1)
+        pts = origins.unsqueeze(3) + dirs.unsqueeze(3) * db  # [6, Hf, Wf, D, 3]
+        # Permute to [6, D, Hf, Wf, 3] to match frustum tensor order
+        pts = pts.permute(0, 3, 1, 2, 4).contiguous()
+        px, py, pz = pts[..., 0], pts[..., 1], pts[..., 2]
+        valid = (px >= -16.0) & (px < 48.0) & (py >= -24.0) & (py < 24.0) & (pz >= -1.0) & (pz <= 4.5)
+        row = ((48.0 - px) / 64.0 * self.bev_grid_h).long().clamp(0, self.bev_grid_h - 1)
+        col = ((24.0 - py) / 48.0 * self.bev_grid_w).long().clamp(0, self.bev_grid_w - 1)
+        bev_idx = (row * self.bev_grid_w + col)[valid]
+        src_idx = torch.nonzero(valid.reshape(-1), as_tuple=False).squeeze(-1)
+        self._cached_src_idx = src_idx
+        self._cached_bev_idx = bev_idx
+        self._cached_key = key
+        return src_idx, bev_idx
+
+    def forward(
+        self,
+        cam_feats: torch.Tensor,
+        cam_rays: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Lift [B, 6, C, Hf, Wf] camera features into [B, d_model, Hg, Wg] BEV + depth_logits."""
+        b, n_cam, c, hf, wf = cam_feats.shape
+        x = cam_feats.reshape(b * n_cam, c, hf, wf)
+        if (hf, wf) != self.lss_hw:
+            x = F.interpolate(x, size=self.lss_hw, mode="bilinear", align_corners=False)
+
+        depth_logits = self.depth_head(x)  # [B*6, D, Hf_lss, Wf_lss]
+        depth_probs = torch.softmax(depth_logits.float(), dim=1).to(x.dtype)
+        ctx = self.ctx_proj(x)  # [B*6, d_model, Hf_lss, Wf_lss]
+
+        # [B, 6, D, d_model, H, W] -> [B, 6*D*H*W, d_model]
+        frustum = (depth_probs.unsqueeze(2) * ctx.unsqueeze(1)).reshape(
+            b, n_cam, self.num_depth_bins, self.d_model, self.lss_hw[0], self.lss_hw[1]
+        )
+        frustum = frustum.permute(0, 1, 2, 4, 5, 3).reshape(b, -1, self.d_model)
+
+        src_idx, bev_idx = self._get_splat_indices(cam_rays)
+        valid_feat = frustum[:, src_idx, :]
+        bev_flat = torch.zeros(b, self.bev_grid_h * self.bev_grid_w, self.d_model, device=x.device, dtype=valid_feat.dtype)
+        bev_flat.index_add_(1, bev_idx, valid_feat)
+        bev_grid = self.bev_refine(bev_flat.transpose(1, 2).reshape(b, self.d_model, self.bev_grid_h, self.bev_grid_w))
+        return bev_grid, depth_logits.reshape(b, n_cam, self.num_depth_bins, self.lss_hw[0], self.lss_hw[1])
+
+    def compute_depth_loss(self, depth_logits: torch.Tensor, gt_depths: torch.Tensor) -> torch.Tensor:
+        """Metric depth cross-entropy loss against [B, 6, Hd, Wd] ground-truth depths."""
+        b, n_cam, d_bins, hf, wf = depth_logits.shape
+        gt = gt_depths.to(device=depth_logits.device, dtype=torch.float32).reshape(b * n_cam, 1, gt_depths.shape[-2], gt_depths.shape[-1])
+        gt_rs = F.interpolate(gt, size=(hf, wf), mode="nearest").squeeze(1)  # [B*6, Hf, Wf]
+        valid = (gt_rs >= 1.5) & (gt_rs <= (self.d_max + 1.0))
+        if not valid.any():
+            return torch.zeros((), device=depth_logits.device, dtype=depth_logits.dtype)
+        step = (self.d_max - self.d_min) / max(1, d_bins - 1)
+        gt_idx = ((gt_rs - self.d_min) / step).round().long().clamp(0, d_bins - 1)
+        logits_flat = depth_logits.float().reshape(b * n_cam, d_bins, hf, wf).permute(0, 2, 3, 1)[valid]
+        return F.cross_entropy(logits_flat, gt_idx[valid]).to(depth_logits.dtype)
+
+
+class V5SceneGroundingHead(nn.Module):
+    """Native V5 explainable perception directly on Shared UVE (with optional Depth-Supervised LSS 3D->BEV)."""
 
     def __init__(
         self,
@@ -50,12 +158,14 @@ class V5SceneGroundingHead(nn.Module):
         bev_channels: int = 8,
         bev_grid_h: int = 16,
         bev_grid_w: int = 16,
+        enable_lss: bool = False,
     ) -> None:
         super().__init__()
         self.uve_dim = int(uve_dim)
         self.bev_channels = int(bev_channels)
         self.bev_grid_h = int(bev_grid_h)
         self.bev_grid_w = int(bev_grid_w)
+        self.enable_lss = bool(enable_lss)
 
         # Cross-attention spatial BEV queries attending directly to V5 Shared UVE tokens
         self.bev_queries = nn.Parameter(torch.randn(1, bev_grid_h * bev_grid_w, d_model) * 0.02)
@@ -67,6 +177,11 @@ class V5SceneGroundingHead(nn.Module):
         self.norm_q2 = nn.LayerNorm(d_model)
         self.ca2 = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
         self.norm_out = nn.LayerNorm(d_model)
+        self.lss = (
+            LSS3DBEVLifter(in_dim=uve_dim, d_model=d_model, bev_grid_h=bev_grid_h, bev_grid_w=bev_grid_w)
+            if self.enable_lss
+            else None
+        )
         self.temporal_bev = BEVTemporalFusion(bev_channels=d_model, grid_size=bev_grid_h)
         self.temporal_gate = nn.Parameter(torch.zeros(1))
 
@@ -128,8 +243,14 @@ class V5SceneGroundingHead(nn.Module):
     def reset_temporal(self) -> None:
         self.temporal_bev.reset()
 
-    def encode_bev_grid(self, uve_tokens: torch.Tensor) -> torch.Tensor:
-        """Decode single-frame spatial BEV feature grid [B, d_model, Hg, Wg] from UVE tokens."""
+    def encode_bev_grid(
+        self,
+        uve_tokens: torch.Tensor,
+        cam_feats: torch.Tensor | None = None,
+        cam_rays: torch.Tensor | None = None,
+        return_depth: bool = False,
+    ):
+        """Decode single-frame spatial BEV feature grid [B, d_model, Hg, Wg] (+ optional LSS 3D-to-BEV)."""
         b = uve_tokens.shape[0]
         kv = self.uve_kv_proj(uve_tokens)
         q = self.bev_queries.expand(b, -1, -1)
@@ -138,7 +259,14 @@ class V5SceneGroundingHead(nn.Module):
         q = q + self.mlp1(self.norm_mlp1(q))
         ca2_out, _ = self.ca2(self.norm_q2(q), kv, kv, need_weights=False)
         q = self.norm_out(q + ca2_out)
-        return q.transpose(1, 2).reshape(b, -1, self.bev_grid_h, self.bev_grid_w)
+        bev_grid = q.transpose(1, 2).reshape(b, -1, self.bev_grid_h, self.bev_grid_w)
+        depth_logits = None
+        if self.lss is not None and cam_feats is not None and cam_rays is not None:
+            lss_bev, depth_logits = self.lss(cam_feats, cam_rays)
+            bev_grid = bev_grid + torch.tanh(self.lss.lss_gate) * lss_bev
+        if return_depth:
+            return bev_grid, depth_logits
+        return bev_grid
 
     def forward(
         self,
@@ -147,9 +275,13 @@ class V5SceneGroundingHead(nn.Module):
         prev_bev_grid: torch.Tensor | None = None,
         T_curr_from_prev: torch.Tensor | None = None,
         use_streaming_temporal: bool = False,
+        cam_feats: torch.Tensor | None = None,
+        cam_rays: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Decode semantic BEV (with optional SE(3) temporal fusion) + TL/Sign states + 2D front heatmaps."""
-        curr_bev = self.encode_bev_grid(uve_tokens)
+        """Decode semantic BEV (LSS 3D + SE(3) temporal fusion) + TL/Sign states + 2D front heatmaps."""
+        curr_bev, depth_logits = self.encode_bev_grid(
+            uve_tokens, cam_feats=cam_feats, cam_rays=cam_rays, return_depth=True
+        )
         if use_streaming_temporal:
             fused = self.temporal_bev.step_streaming(curr_bev, T_curr_from_prev=T_curr_from_prev)
             bev_grid = curr_bev + torch.tanh(self.temporal_gate) * (fused - curr_bev)
@@ -174,7 +306,7 @@ class V5SceneGroundingHead(nn.Module):
 
         hms = self.hm_head(f_map)
         hms = F.interpolate(hms, size=(36, 64), mode="bilinear", align_corners=False)
-        return {
+        out = {
             "bev_sem_logits": bev_sem_logits,
             "bev_feat_grid": bev_grid,
             "tl_logits": tl_logits,
@@ -184,6 +316,9 @@ class V5SceneGroundingHead(nn.Module):
             "tl_hm_logits": hms[:, 0:1],
             "ped_hm_logits": hms[:, 1:2],
         }
+        if depth_logits is not None:
+            out["lss_depth_logits"] = depth_logits
+        return out
 
     def compute_loss(
         self,
@@ -195,6 +330,7 @@ class V5SceneGroundingHead(nn.Module):
         gt_sign_dist: torch.Tensor | None = None,
         gt_tl_hm: torch.Tensor | None = None,
         gt_ped_hm: torch.Tensor | None = None,
+        gt_depths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Joint class-balanced semantic BEV (BCE + Dice) + TL/Sign + 2D heatmap grounding loss."""
         device = preds["bev_sem_logits"].device
@@ -270,6 +406,11 @@ class V5SceneGroundingHead(nn.Module):
                 ).to(dtype)
                 total = total + 0.25 * hm_l
                 stats[stat_key] = float(hm_l.item())
+
+        if self.lss is not None and gt_depths is not None and "lss_depth_logits" in preds:
+            d_loss = self.lss.compute_depth_loss(preds["lss_depth_logits"], gt_depths)
+            total = total + 0.60 * d_loss.to(dtype)
+            stats["ground_lss_depth"] = float(d_loss.item())
 
         stats["ground_total"] = float(total.item())
         return total, stats

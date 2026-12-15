@@ -34,6 +34,8 @@ class DualSystemVLAPolicy(nn.Module):
         compact_heads: int = 8,
         grounding_bev_grid: int = 16,
         grounding_pool_hw: tuple[int, int] | None = None,
+        fpn_stride: int = 16,
+        enable_lss: bool = False,
     ) -> None:
         super().__init__()
         self.uve_dim = int(uve_dim)
@@ -53,7 +55,7 @@ class DualSystemVLAPolicy(nn.Module):
             pretrained=pretrained_backbone,
             freeze_backbone=False,
             unfreeze_last_n_blocks=2,
-            fpn_stride=16,
+            fpn_stride=int(fpn_stride),
         )
         self.ray_proj = nn.Linear(6, uve_dim)
         self.cam_emb = nn.Parameter(torch.randn(1, num_cams, 1, uve_dim) * 0.02)
@@ -64,6 +66,7 @@ class DualSystemVLAPolicy(nn.Module):
                 d_model=uve_dim,
                 bev_grid_h=int(grounding_bev_grid),
                 bev_grid_w=int(grounding_bev_grid),
+                enable_lss=bool(enable_lss),
             )
             if self.enable_scene_grounding
             else None
@@ -172,6 +175,7 @@ class DualSystemVLAPolicy(nn.Module):
         gt_ped_hm: torch.Tensor | None = None,
         rgb_history: torch.Tensor | None = None,
         rel_poses_to_next: torch.Tensor | None = None,
+        gt_depths: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         uve_tok, uve_feats = self.extract_uve_tokens(rgb_6cam, cam_rays=cam_rays, return_feats=True)
         s2_out = self.system2(uve_tok, nav_command_ids=nav_command_ids, caption_texts=caption_texts)
@@ -188,7 +192,7 @@ class DualSystemVLAPolicy(nn.Module):
                     for ti in range(t_hist):
                         h_tok, h_feats = self.extract_uve_tokens(rgb_history[:, ti], cam_rays=cam_rays, return_feats=True)
                         hg_tok = self.extract_grounding_tokens(h_tok, h_feats, cam_rays=cam_rays)
-                        curr_h = self.grounding.encode_bev_grid(hg_tok)
+                        curr_h = self.grounding.encode_bev_grid(hg_tok, cam_feats=h_feats, cam_rays=cam_rays)
                         if prev_bev_grid is None:
                             prev_bev_grid = curr_h
                         else:
@@ -204,9 +208,11 @@ class DualSystemVLAPolicy(nn.Module):
                 uve_feats[:, 0],
                 prev_bev_grid=prev_bev_grid,
                 T_curr_from_prev=T_last,
+                cam_feats=uve_feats,
+                cam_rays=cam_rays,
             )
             bev_tokens = self._pool_bev_tokens(g_pred["bev_feat_grid"])
-            if any(x is not None for x in (gt_bev_sem, gt_tl_state, gt_sign_state, gt_tl_hm, gt_ped_hm)):
+            if any(x is not None for x in (gt_bev_sem, gt_tl_state, gt_sign_state, gt_tl_hm, gt_ped_hm, gt_depths)):
                 g_loss, g_stats = self.grounding.compute_loss(
                     g_pred,
                     gt_bev_sem=gt_bev_sem,
@@ -216,6 +222,7 @@ class DualSystemVLAPolicy(nn.Module):
                     gt_sign_dist=gt_sign_dist,
                     gt_tl_hm=gt_tl_hm,
                     gt_ped_hm=gt_ped_hm,
+                    gt_depths=gt_depths,
                 )
 
         s1_loss, s1_stats = self.system1.compute_loss(
@@ -260,7 +267,7 @@ class DualSystemVLAPolicy(nn.Module):
         return_attn: bool = True,
         T_curr_from_prev: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Decoupled Dual-System real-time tick: Shared UVE -> Temporal Grounding + System 2 + System 1."""
+        """Decoupled Dual-System real-time tick: Shared UVE -> LSS + Temporal Grounding + System 2 + System 1."""
         uve_tok, uve_feats = self.extract_uve_tokens(rgb_6cam, cam_rays=cam_rays, return_feats=True)
         if self._cached_intent is None or (step_idx % max(1, s2_period) == 0):
             s2_out = self.system2(uve_tok, nav_command_ids=nav_command_ids)
@@ -276,6 +283,8 @@ class DualSystemVLAPolicy(nn.Module):
                 uve_feats[:, 0],
                 T_curr_from_prev=T_curr_from_prev,
                 use_streaming_temporal=True,
+                cam_feats=uve_feats,
+                cam_rays=cam_rays,
             )
             bev_tokens = self._pool_bev_tokens(g_pred["bev_feat_grid"])
 

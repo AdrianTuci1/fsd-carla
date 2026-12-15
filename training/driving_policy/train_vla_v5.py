@@ -94,6 +94,7 @@ class UE58VLADataset(Dataset):
                 "bev_sems": blob["bev_sems"] if "bev_sems" in blob else None,
                 "tl_hms": blob["tl_hms"] if "tl_hms" in blob else None,
                 "ped_hms": blob["ped_hms"] if "ped_hms" in blob else None,
+                "depths_low": blob["depths_low"] if "depths_low" in blob else None,
             }
         self._npz_cache[si] = heavy
         if len(self._npz_cache) > self.max_open_shards:
@@ -135,6 +136,7 @@ class UE58VLADataset(Dataset):
             bev_t = bev_t / 255.0
         tl_hm_raw = heavy["tl_hms"][fi] if heavy["tl_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
         ped_hm_raw = heavy["ped_hms"][fi] if heavy["ped_hms"] is not None else np.zeros((36, 64), dtype=np.uint8)
+        dep_raw = heavy["depths_low"][fi] if heavy["depths_low"] is not None else np.zeros((6, 72, 128), dtype=np.float32)
 
         item = {
             "rgb_6cam": rgb,
@@ -153,6 +155,7 @@ class UE58VLADataset(Dataset):
             "gt_sign_dist": torch.tensor(s["sign_dists"][fi], dtype=torch.float32),
             "gt_tl_hm": torch.from_numpy(np.asarray(tl_hm_raw, dtype=np.float32)) / 255.0,
             "gt_ped_hm": torch.from_numpy(np.asarray(ped_hm_raw, dtype=np.float32)) / 255.0,
+            "gt_depths": torch.from_numpy(np.asarray(dep_raw, dtype=np.float32)),
             "scene_caption": str(s["scene_captions"][fi]),
         }
         if self.temporal_frames > 1:
@@ -280,6 +283,8 @@ def train_vla_v5(
             if m_cfg.get("grounding_pool_hw")
             else None
         ),
+        fpn_stride=int(m_cfg.get("fpn_stride", 16)),
+        enable_lss=bool(m_cfg.get("enable_lss", False)),
     ).to(device)
     init_src = init_from or cfg.get("init_from")
     if init_src and Path(init_src).is_file():
@@ -372,6 +377,7 @@ def train_vla_v5(
                     gt_ped_hm=batch["gt_ped_hm"].to(device, non_blocking=True),
                     rgb_history=rgb_hist_t,
                     rel_poses_to_next=rel_pose_t,
+                    gt_depths=batch["gt_depths"].to(device, non_blocking=True) if "gt_depths" in batch else None,
                 )
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss in VLA V5 ep={ep} step={steps + 1}: {stats}")
@@ -459,6 +465,7 @@ def train_vla_v5(
                         gt_ped_hm=batch["gt_ped_hm"].to(device, non_blocking=True),
                         rgb_history=rgb_hist_v,
                         rel_poses_to_next=rel_pose_v,
+                        gt_depths=batch["gt_depths"].to(device, non_blocking=True) if "gt_depths" in batch else None,
                     )
                     u_tok, u_feats = model.extract_uve_tokens(rgb_v, cam_rays=rays, return_feats=True)
                     s2_v = model.system2(u_tok, nav_command_ids=nav_v)
@@ -470,7 +477,7 @@ def train_vla_v5(
                             for ti in range(rgb_hist_v.shape[1]):
                                 h_t, h_f = model.extract_uve_tokens(rgb_hist_v[:, ti], cam_rays=rays, return_feats=True)
                                 hg_t = model.extract_grounding_tokens(h_t, h_f, cam_rays=rays)
-                                ch = model.grounding.encode_bev_grid(hg_t)
+                                ch = model.grounding.encode_bev_grid(hg_t, cam_feats=h_f, cam_rays=rays)
                                 if prev_b is None:
                                     prev_b = ch
                                 else:
@@ -478,7 +485,14 @@ def train_vla_v5(
                                     prev_b = ch + torch.tanh(model.grounding.temporal_gate) * (fh - ch)
                             t_last = rel_pose_v[:, -1]
                         g_tok = model.extract_grounding_tokens(u_tok, u_feats, cam_rays=rays)
-                        gp = model.grounding(g_tok, u_feats[:, 0], prev_bev_grid=prev_b, T_curr_from_prev=t_last)
+                        gp = model.grounding(
+                            g_tok,
+                            u_feats[:, 0],
+                            prev_bev_grid=prev_b,
+                            T_curr_from_prev=t_last,
+                            cam_feats=u_feats,
+                            cam_rays=rays,
+                        )
                         bev_tok_v = model._pool_bev_tokens(gp["bev_feat_grid"])
                         tl_pred = gp["tl_logits"].argmax(dim=-1)
                         tl_ok += int((tl_pred == tl_v).sum().item())

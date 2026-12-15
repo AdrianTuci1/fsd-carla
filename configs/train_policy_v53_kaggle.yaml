@@ -1,0 +1,42 @@
+# Driving Policy V5.3 (Stronger Backbone ConvNeXt-Small FPN-8 + Depth-Supervised LSS 3D->BEV + Temporal BEV + Direction Loss)
+# Designed for Kaggle Free T4 (16GB VRAM, FP16 + GradScaler, <12h total).
+seed: 42
+run_name: vla-v53-kaggle-convnexts-lss
+dataset_dir: /tmp/datasets/ue58_v5_dataset
+out_dir: /tmp/checkpoints/driving_policy_v53
+modal_remote_dir: /driving_policy_v53
+driving_only: true                                   # Use 200 car driving episodes (ep_000..199)
+
+model:
+  backbone_name: convnext_small                      # 50M ImageNet-22k ConvNeXt-Small (2x deeper than Tiny)
+  pretrained_backbone: true
+  fpn_stride: 8                                      # 36x64 HD camera feature maps (4x finer than stride 16)
+  uve_dim: 256
+  system2_mode: compact                              # Native scratch Transformer (~14.4M params)
+  compact_dim: 384
+  compact_layers: 8
+  compact_heads: 8
+  expert_preset: prod_40m                            # System 1 Flow-Matching Action Expert (~40M params)
+  num_intent_tokens: 16
+  num_waypoints: 16
+  pool_hw: [4, 6]
+  grounding_pool_hw: [9, 16]
+  grounding_bev_grid: 32                             # 32x32 BEV queries (1.5m/query)
+  enable_scene_grounding: true
+  enable_lss: true                                   # Depth-Supervised Lift-Splat-Shoot (32 bins, 2m-50m)
+
+training:
+  epochs: 6                                          # ~1.6-1.8h/ep on T4 (~10h total, fits 12h Kaggle limit)
+  batch_size: 6                                      # Fits cleanly in Kaggle T4 16GB (~10-12 GB VRAM)
+  grad_accum_steps: 7                                # Effective batch size = 42
+  lr: 2.5e-4
+  backbone_lr_scale: 0.25                            # Backbone fine-tune LR (6.25e-5)
+  weight_decay: 1.5e-2
+  num_workers: 2
+  frame_stride: 2                                    # ~24k samples/epoch
+  temporal_frames: 3                                 # [t-4, t-2, t] (0.4s SE(3) Temporal BEV Fusion)
+  temporal_step_gap: 2
+  augment: true                                      # Brightness/contrast/gamma jitter
+  precision: fp16                                    # T4 native FP16 + GradScaler
+  grad_clip_norm: 1.0
+  wandb_project: fsd-carla                           # Live W&B step & epoch telemetry

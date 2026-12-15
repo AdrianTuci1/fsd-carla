@@ -73,13 +73,18 @@ class MultiCamBackbone(nn.Module):
             self.proj = nn.Conv2d(self.feat_channels, out_dim, kernel_size=1)
             self.vit_mode = True
             self._configure_freezing(freeze_backbone, unfreeze_last_n_blocks)
-        elif name == "convnext_tiny":
+        elif name in ("convnext_tiny", "convnext_small"):
             import timm
 
             self.target_hw = None
             out_idx = (-4, -3, -2, -1) if self.fpn_stride == 4 else ((-3, -2, -1) if self.fpn_stride == 8 else (-2, -1))
+            timm_id = (
+                "convnext_small.fb_in22k_ft_in1k_384"
+                if name == "convnext_small"
+                else "convnext_tiny.fb_in22k_ft_in1k_384"
+            )
             self.encoder = timm.create_model(
-                "convnext_tiny.fb_in22k_ft_in1k_384",
+                timm_id,
                 pretrained=pretrained,
                 features_only=True,
                 out_indices=out_idx,
@@ -160,7 +165,7 @@ class MultiCamBackbone(nn.Module):
             wf = x.shape[-1] // 14
             patch_tokens = tokens[:, -hf * wf :, :]
             feat = patch_tokens.transpose(1, 2).reshape(b * n_cam, self.feat_channels, hf, wf)
-        elif self.name == "convnext_tiny":
+        elif self.name in ("convnext_tiny", "convnext_small"):
             feats_ms = self.encoder(x)
             if self.fpn_stride == 4:
                 f4, f8, f16, f32 = feats_ms

@@ -220,6 +220,8 @@ class AutonomousDrivingEngine:
                     if vla_cfg.get("grounding_pool_hw")
                     else None
                 ),
+                fpn_stride=int(vla_cfg.get("fpn_stride", 16)),
+                enable_lss=bool(vla_cfg.get("enable_lss", False)),
             ).to(self.device).eval()
             self.vla_v2.load_state_dict(vla_sd, strict=False)
 
